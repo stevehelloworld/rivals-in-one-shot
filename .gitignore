@@ -8,3 +8,6 @@ dist/
 .idea/
 .playwright-cli/
 output/playwright/
+.impeccable/
+ANALYSIS.md
+assets/images/arena-preview.prompt.txt

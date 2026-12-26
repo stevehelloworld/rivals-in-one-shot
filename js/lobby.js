@@ -6,12 +6,19 @@ export function bindLobby(onStart) {
   const tabs = [document.getElementById('tab-ai'), document.getElementById('tab-online')];
   const panels = [document.getElementById('ai-panel'), document.getElementById('online-panel')];
   const picker = document.getElementById('ai-map');
+  const onlinePicker = document.getElementById('online-map');
   const preview = document.querySelector('.arena-preview');
   const previewName = preview.querySelector('.arena-preview-name');
   const image = preview.querySelector('img');
-  picker.replaceChildren(...maps.map(map => new Option(map.name, map.id)), new Option('Random', 'random'));
+  const populateMaps = select => {
+    if (!select) return;
+    select.replaceChildren(...maps.map(map => new Option(map.name, map.id)), new Option('Random', 'random'));
+  };
+  populateMaps(picker);
+  populateMaps(onlinePicker);
   const updatePreview = () => {
-    const map = tabs[1].getAttribute('aria-selected') === 'true' ? 'sunset' : picker.value;
+    const isOnline = tabs[1].getAttribute('aria-selected') === 'true';
+    const map = isOnline && onlinePicker ? onlinePicker.value : picker.value;
     preview.dataset.map = map;
     const selected = getMap(map);
     image.src = 'assets/images/' + selected.preview;
@@ -19,6 +26,7 @@ export function bindLobby(onStart) {
     previewName.textContent = map === 'random' ? `Random · ${maps.length} arenas · chosen at match start` : selected.name;
   };
   picker.addEventListener('change', updatePreview);
+  onlinePicker?.addEventListener('change', updatePreview);
   updatePreview();
   const mode = index => {
     tabs.forEach((tab, i) => {
@@ -62,4 +70,5 @@ export function bindLobby(onStart) {
           event.clientY < rect.top || event.clientY > rect.bottom)) dialog.close();
     });
   }
+  return { selectOnlineTab: () => mode(1), updatePreview };
 }

@@ -13,6 +13,8 @@ const WEAPON_NAMES = new Set([
 ]);
 
 const WEAPON_IDS = new Set(['ar', 'handgun', 'fists', 'grenade', 'rpg', 'smg', 'shotgun', 'marksman', 'sniper', 'lmg', 'revolver']);
+const VALID_MODES = new Set(['teams', 'ffa']);
+const VALID_MAPS = new Set(['sunset', 'dock', 'foundry', 'viaduct', 'courtyard']);
 const RELAY_TYPES = new Set([
   'state',
   'shot_fx',
@@ -20,6 +22,7 @@ const RELAY_TYPES = new Set([
   'nade',
   'damage',
   'freeze',
+  'room_config',
   'match_start',
   'round_start',
   'rematch',
@@ -56,6 +59,11 @@ function eventId(value) {
   return /^[a-z0-9_-]{1,40}$/i.test(value) ? value : null;
 }
 
+function playerId(value) {
+  if (typeof value !== 'string') return null;
+  return /^p[1-9]\d?$/.test(value) ? value : null;
+}
+
 function sanitizeRelayMessage(msg) {
   if (!msg || typeof msg !== 'object' || !RELAY_TYPES.has(msg.type)) return null;
 
@@ -67,7 +75,12 @@ function sanitizeRelayMessage(msg) {
       const yaw = finite(msg.yaw, -Math.PI * 4, Math.PI * 4);
       const slot = integer(msg.slot, 0, 4);
       if ([x, y, z, yaw, slot].some((v) => v === null)) return null;
-      return { type: 'state', x, y, z, yaw, slot };
+      const out = { type: 'state', x, y, z, yaw, slot };
+      if (typeof msg.sliding === 'boolean') out.sliding = msg.sliding;
+      if (typeof msg.weaponId === 'string' && WEAPON_IDS.has(msg.weaponId)) {
+        out.weaponId = msg.weaponId;
+      }
+      return out;
     }
     case 'shot_fx': {
       const origin = vector(msg.origin);
@@ -143,7 +156,7 @@ function sanitizeRelayMessage(msg) {
       const damage = finite(msg.damage, 0.1, 150);
       const id = eventId(msg.eventId);
       if (damage === null || !id) return null;
-      return {
+      const out = {
         type: 'damage',
         damage,
         eventId: id,
@@ -152,18 +165,37 @@ function sanitizeRelayMessage(msg) {
         weapon: weaponName(msg.weapon),
         weaponId: weaponId(msg.weaponId),
       };
+      const tid = playerId(msg.targetId);
+      if (tid) out.targetId = tid;
+      return out;
     }
     case 'freeze': {
       if (typeof msg.frozen !== 'boolean') return null;
       return { type: 'freeze', frozen: msg.frozen };
     }
+    case 'room_config': {
+      const validMode = VALID_MODES.has(msg.mode);
+      const validMap = VALID_MAPS.has(msg.map) || msg.map === 'random';
+      if (!validMode && !validMap) return null;
+      const out = { type: 'room_config' };
+      if (validMode) out.mode = msg.mode;
+      if (validMap) out.map = msg.map;
+      return out;
+    }
     case 'round_start': {
       const round = integer(msg.round, 1, 99);
-      return round === null ? null : { type: 'round_start', round };
+      if (round === null) return null;
+      const out = { type: 'round_start', round };
+      if (VALID_MAPS.has(msg.map)) out.map = msg.map;
+      return out;
     }
     case 'match_start':
-    case 'rematch':
-      return { type: msg.type };
+    case 'rematch': {
+      const out = { type: msg.type };
+      if (VALID_MODES.has(msg.mode)) out.mode = msg.mode;
+      if (VALID_MAPS.has(msg.map)) out.map = msg.map;
+      return out;
+    }
     default:
       return null;
   }
@@ -171,5 +203,7 @@ function sanitizeRelayMessage(msg) {
 
 module.exports = {
   RELAY_TYPES,
+  VALID_MODES,
+  VALID_MAPS,
   sanitizeRelayMessage,
 };

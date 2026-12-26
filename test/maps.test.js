@@ -43,3 +43,27 @@ test('each arena has a distinct layout, preview and unobstructed spawns', async 
   assert.equal(layouts.size, maps.length);
   assert.equal(getMap('unknown').id, 'sunset');
 });
+
+test('all 6 multiplayer spawns per arena are unobstructed', async () => {
+  const { maps } = await import('../js/maps/index.mjs');
+  const { getArenaSpawns } = await import('../js/maps/spawns.mjs');
+  for (const map of maps) {
+    const solids = [];
+    map.build((x, y, z, w, h, d, color, options) => {
+      if (options?.collide !== false) solids.push([x, y, z, w, h, d]);
+    });
+    const { all } = getArenaSpawns(map);
+    assert.equal(all.length, 6);
+    for (const [sx, sy, sz] of all) {
+      assert.ok(
+        !solids.some(([x, y, z, w, h, d]) =>
+          Math.abs(sx - x) < w / 2 + 0.4 &&
+          Math.abs(sz - z) < d / 2 + 0.4 &&
+          sy < y + h &&
+          sy + 1.8 > y
+        ),
+        `${map.id} multiplayer spawn [${sx}, ${sy}, ${sz}] intersects cover`
+      );
+    }
+  }
+});

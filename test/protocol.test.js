@@ -110,3 +110,70 @@ test('accepts valid freeze packets and rejects invalid ones', () => {
   assert.equal(sanitizeRelayMessage({ type: 'freeze', frozen: 'true' }), null);
   assert.equal(sanitizeRelayMessage({ type: 'freeze', frozen: 1 }), null);
 });
+
+test('supports room_config and optional multiplayer fields', () => {
+  assert.deepEqual(
+    sanitizeRelayMessage({ type: 'room_config', mode: 'ffa', map: 'dock' }),
+    { type: 'room_config', mode: 'ffa', map: 'dock' }
+  );
+  assert.deepEqual(
+    sanitizeRelayMessage({ type: 'room_config', map: 'random' }),
+    { type: 'room_config', map: 'random' }
+  );
+  assert.equal(sanitizeRelayMessage({ type: 'room_config', mode: 'invalid' }), null);
+
+  assert.deepEqual(
+    sanitizeRelayMessage({
+      type: 'state',
+      x: 1,
+      y: 0,
+      z: 2,
+      yaw: 0.2,
+      slot: 0,
+      sliding: true,
+      weaponId: 'sniper',
+    }),
+    {
+      type: 'state',
+      x: 1,
+      y: 0,
+      z: 2,
+      yaw: 0.2,
+      slot: 0,
+      sliding: true,
+      weaponId: 'sniper',
+    }
+  );
+
+  assert.deepEqual(
+    sanitizeRelayMessage({
+      type: 'damage',
+      damage: 25,
+      eventId: 'shot-2',
+      target: 'other',
+      targetId: 'p3',
+      head: false,
+      weapon: 'ASSAULT RIFLE',
+      weaponId: 'ar',
+    }),
+    {
+      type: 'damage',
+      damage: 25,
+      eventId: 'shot-2',
+      target: 'other',
+      targetId: 'p3',
+      head: false,
+      weapon: 'ASSAULT RIFLE',
+      weaponId: 'ar',
+    }
+  );
+
+  assert.deepEqual(
+    sanitizeRelayMessage({ type: 'match_start', mode: 'ffa', map: 'foundry' }),
+    { type: 'match_start', mode: 'ffa', map: 'foundry' }
+  );
+  assert.deepEqual(
+    sanitizeRelayMessage({ type: 'round_start', round: 2, map: 'viaduct' }),
+    { type: 'round_start', round: 2, map: 'viaduct' }
+  );
+});

@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { stairFloor } from './stairs.mjs';
 import { createLoadout } from './weapons.js';
 import { ArenaNavigator } from './navigation.mjs';
-import { setRivalFrozenVisual } from './map.js';
+import { setRivalFrozenVisual, setRivalWeaponVisual } from './map.js';
+
+const navigatorCache = new Map();
 
 const JUMP = 9.2;
 const GRAVITY = 28;
@@ -107,13 +109,19 @@ export class Bot {
     return this.loadout[this.slot];
   }
 
-  spawn(pos) {
+  spawn(pos, mapId = null) {
     if (this._hitFlashT) {
       clearTimeout(this._hitFlashT);
       this._hitFlashT = null;
     }
     this.setFrozen(false);
-    this.navigator = new ArenaNavigator(this.colliders);
+    if (mapId && navigatorCache.has(mapId)) {
+      this.navigator = navigatorCache.get(mapId);
+    } else {
+      this.navigator = new ArenaNavigator(this.colliders);
+      if (mapId) navigatorCache.set(mapId, this.navigator);
+    }
+    this._lastWeaponId = null;
     this.navTimer = 0;
     this.path = [];
     this.retreatT = 0;
@@ -134,6 +142,8 @@ export class Bot {
     this.playerVel.set(0, 0, 0);
     this.mesh.visible = true;
     this.mesh.position.set(pos.x, pos.y, pos.z);
+    setRivalWeaponVisual(this.mesh, this.weapon.id);
+    this._lastWeaponId = this.weapon.id;
   }
 
   takeDamage(amount) {
@@ -442,6 +452,10 @@ export class Bot {
 
     const grenade = this.loadout[grenadeSlot];
     if (grenade && grenade.cd <= 0 && grenade.ammo < 1) grenade.ammo = 1;
+    if (this.weapon.id !== this._lastWeaponId) {
+      setRivalWeaponVisual(this.mesh, this.weapon.id);
+      this._lastWeaponId = this.weapon.id;
+    }
 
     return { shots, nades, melee };
   }

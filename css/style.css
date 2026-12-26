@@ -72,8 +72,17 @@ svg { width: 24px; height: 24px; flex: 0 0 auto; }
 #join-code { width: 100%; min-width: 0; height: 48px; border: 1px solid var(--line); border-radius: 4px; padding: 8px 14px; background: var(--bg); color: var(--text); font-size: 22px; text-transform: uppercase; letter-spacing: 0.05em; user-select: text; }
 #join-code::placeholder { color: var(--muted); opacity: 1; }
 .join-row .btn-secondary { background: var(--blue); border-color: var(--blue); }
-.room-code-line { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); padding: 14px 0; color: var(--muted); font-size: 14px; }
-#room-code-display { color: var(--yellow); font: 700 28px var(--display); letter-spacing: 0.05em; }
+.room-code-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); padding: 14px 0; color: var(--muted); font-size: 14px; }
+#room-code-display { color: var(--yellow); font: 700 28px var(--display); letter-spacing: 0.05em; margin-left: 6px; }
+.btn-copy { min-height: 36px; padding: 4px 12px; font-size: 16px; }
+.room-players { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0 4px; align-items: center; font-size: 13px; color: var(--muted); }
+.room-players-count { width: 100%; font: 700 15px var(--display); color: var(--text); letter-spacing: 0.04em; }
+.player-chip { padding: 3px 9px; border-radius: 3px; border: 1px solid var(--line); background: var(--raised); color: var(--text); font: 700 14px var(--display); }
+.player-chip.blue { border-color: #3b82f6; color: var(--you); }
+.player-chip.red { border-color: #ef4444; color: var(--enemy); }
+.player-chip.host::after { content: ' ★'; color: var(--yellow); }
+.player-chip.offline { opacity: 0.5; }
+#btn-start-online { margin-top: 10px; }
 .lobby-status { color: var(--cyan); font-size: 14px; line-height: 20px; min-height: 20px; margin-top: 10px; }
 .loadout-preview { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 16px 0; margin-top: 20px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .slot-preview { display: flex; flex-direction: column; gap: 5px; align-items: center; font: 700 19px var(--display); }
@@ -158,7 +167,7 @@ input[type='checkbox'] { accent-color: var(--blue); width: 24px; height: 24px; j
 
 /* Broadcast HUD: the center stays clear. */
 #hud { position: fixed; inset: 0; pointer-events: none; z-index: 50; font-variant-numeric: tabular-nums; }
-#scoreboard { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 20px; padding: 8px 18px; border: 1px solid #8b9bb3; border-radius: 4px; background: rgba(10, 17, 29, 0.94); }
+#scoreboard { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 20px; padding: 8px 18px; border: 1px solid #8b9bb3; border-radius: 4px; background: rgba(10, 17, 29, 0.94); pointer-events: auto; }
 #scoreboard .team { display: flex; align-items: center; gap: 10px; }
 #scoreboard .name { font-size: 13px; font-weight: 600; }
 #scoreboard .score { font: 700 36px/1 var(--display); min-width: 20px; text-align: center; }
@@ -190,6 +199,7 @@ input[type='checkbox'] { accent-color: var(--blue); width: 24px; height: 24px; j
 #hitmarker::before { width: 22px; height: 2px; top: 10px; }
 #hitmarker::after { width: 2px; height: 22px; left: 10px; }
 #hitmarker.kill::before, #hitmarker.kill::after { background: var(--red); }
+#damage-indicator { position: absolute; left: 50%; top: 50%; width: 164px; height: 164px; border-radius: 50%; border: 4px solid transparent; border-top-color: rgba(255, 80, 64, 0.92); transform: translate(-50%, -50%) rotate(var(--dmg-angle, 0deg)); pointer-events: none; filter: drop-shadow(0 0 6px rgba(255, 80, 64, 0.65)); }
 #hp-bar-wrap { position: absolute; bottom: 24px; left: 24px; padding: 12px 14px; display: flex; align-items: center; gap: 10px; background: rgba(10, 17, 29, 0.94); border: 1px solid var(--line); border-radius: 4px; }
 .hp-label { color: var(--muted); font: 700 16px var(--display); }
 .hp-track { width: 140px; height: 6px; background: #36465d; overflow: hidden; border-radius: 1px; }
@@ -273,6 +283,7 @@ input[type='checkbox'] { accent-color: var(--blue); width: 24px; height: 24px; j
 .overlay-card h2.defeat { color: var(--red); }
 .overlay-card .btn-secondary { width: 100%; margin-top: 10px; }
 #match-end-score { font: 700 52px var(--display); color: var(--yellow); }
+.match-end-stats { font: 600 15px var(--display); color: var(--cyan); letter-spacing: 0.04em; margin-top: -10px; margin-bottom: 20px; }
 #boot-status { z-index: 1000; }
 #boot-message { overflow-wrap: anywhere; }
 body.hurt::after { content: ''; position: fixed; inset: 0; z-index: 80; pointer-events: none; box-shadow: inset 0 0 100px rgba(164,35,26,0.65); }

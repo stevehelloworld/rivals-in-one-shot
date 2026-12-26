@@ -30,7 +30,7 @@
       <section class="match-sheet" aria-label="Choose your match">
         <div class="mode-tabs" role="tablist" aria-label="Game mode">
           <button id="tab-ai" type="button" role="tab" aria-selected="true" aria-controls="ai-panel">VS AI</button>
-          <button id="tab-online" type="button" role="tab" aria-selected="false" aria-controls="online-panel" tabindex="-1">ONLINE 1v1</button>
+          <button id="tab-online" type="button" role="tab" aria-selected="false" aria-controls="online-panel" tabindex="-1">ONLINE</button>
         </div>
         <div id="ai-panel" role="tabpanel" aria-labelledby="tab-ai">
           <p class="match-description">Choose your pace. Win five rounds.</p>
@@ -40,17 +40,21 @@
             <button id="btn-play-hard" class="btn-diff hard" type="button" aria-pressed="false">HARD</button>
           </div>
           <button id="btn-start-ai" class="btn-primary play-button" type="button"><span>PLAY EASY</span><svg aria-hidden="true"><use href="#icon-play" /></svg></button>
-          <button id="btn-online-shortcut" class="online-shortcut" type="button"><svg aria-hidden="true"><use href="#icon-online" /></svg><span><strong>Online 1v1</strong> — Create room or join</span><svg aria-hidden="true"><use href="#icon-chevron" /></svg></button>
+          <button id="btn-online-shortcut" class="online-shortcut" type="button"><svg aria-hidden="true"><use href="#icon-online" /></svg><span><strong>Online (2–6P)</strong> — Create room or join</span><svg aria-hidden="true"><use href="#icon-chevron" /></svg></button>
         </div>
         <div id="online-panel" role="tabpanel" aria-labelledby="tab-online" hidden>
-          <p class="match-description">One rival. One room. First to five.</p>
+          <p class="match-description">Up to 6 players. Team Battle or Free-for-All.</p>
+          <label class="map-choice">MODE <select id="online-mode"><option value="teams">Team Battle (up to 3v3)</option><option value="ffa">Free-for-All (up to 6)</option></select></label>
+          <label class="map-choice">ARENA <select id="online-map"><option value="sunset">Sunset Arena</option><option value="dock">Container Dock</option><option value="random">Random</option></select></label>
           <button id="btn-create" class="btn-primary" type="button">CREATE ROOM</button>
           <div class="join-row">
             <label class="sr-only" for="join-code">Four-character room code</label>
             <input id="join-code" type="text" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" autocapitalize="characters" />
             <button id="btn-join" class="btn-secondary" type="button">JOIN</button>
           </div>
-          <div class="room-code-line">ROOM <span id="room-code-display">----</span></div>
+          <div class="room-code-line"><span>ROOM <span id="room-code-display">----</span></span><button id="btn-copy-invite" class="btn-secondary btn-copy" type="button" hidden>COPY LINK</button></div>
+          <div id="room-players" class="room-players hidden" aria-live="polite"></div>
+          <button id="btn-start-online" class="btn-primary hidden" type="button" disabled>START MATCH (2+)</button>
           <p id="lobby-status" class="lobby-status" role="status"></p>
         </div>
         <div class="loadout-preview" aria-label="Default loadout">
@@ -176,6 +180,7 @@
       <div class="ch-dot"></div>
     </div>
     <div id="hitmarker" class="hidden"></div>
+    <div id="damage-indicator" class="hidden" aria-hidden="true"></div>
 
     <div id="hp-bar-wrap">
       <div class="hp-label">HP</div>
@@ -268,6 +273,7 @@
     <div class="overlay-card big">
       <h2 id="match-end-title">VICTORY</h2>
       <p id="match-end-score">5 — 2</p>
+      <p id="match-end-stats" class="match-end-stats"></p>
       <button id="btn-rematch" class="btn-primary">REMATCH</button>
       <button id="btn-menu" class="btn-secondary">MENU</button>
     </div>

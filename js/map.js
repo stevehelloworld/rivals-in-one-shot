@@ -154,13 +154,15 @@ export function buildArena(scene) {
   return arena;
 }
 
-/** Simple capsule-like rival body */
-export function createRivalMesh() {
+/** Simple capsule-like rival body with team colors, 3rd-person weapon, and slide posture */
+export function createRivalMesh(teamColor = 0xef4444) {
   const g = new THREE.Group();
+  const isBlue = teamColor === 0x3b82f6;
+  const headColor = isBlue ? 0x93c5fd : 0xfca5a5;
 
   const body = new THREE.Mesh(
     new THREE.CapsuleGeometry(0.4, 0.9, 4, 8),
-    new THREE.MeshLambertMaterial({ color: 0xef4444 })
+    new THREE.MeshLambertMaterial({ color: teamColor })
   );
   body.position.y = 1.0;
   body.castShadow = true;
@@ -168,7 +170,7 @@ export function createRivalMesh() {
 
   const head = new THREE.Mesh(
     new THREE.BoxGeometry(0.55, 0.55, 0.55),
-    new THREE.MeshLambertMaterial({ color: 0xfca5a5 })
+    new THREE.MeshLambertMaterial({ color: headColor })
   );
   head.position.y = 1.85;
   head.castShadow = true;
@@ -185,20 +187,87 @@ export function createRivalMesh() {
   // Team marker ring
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(0.55, 0.06, 6, 16),
-    new THREE.MeshBasicMaterial({ color: 0xef4444 })
+    new THREE.MeshBasicMaterial({ color: teamColor })
   );
   ring.rotation.x = Math.PI / 2;
   ring.position.y = 0.08;
   g.add(ring);
 
+  // Third-person held weapon group
+  const heldWeapon = new THREE.Group();
+  heldWeapon.position.set(0.44, 1.08, 0.28);
+
+  const gun = new THREE.Group();
+  const gBody = new THREE.Mesh(
+    new THREE.BoxGeometry(0.11, 0.13, 0.5),
+    new THREE.MeshLambertMaterial({ color: 0x2d2d3a })
+  );
+  const gBarrel = new THREE.Mesh(
+    new THREE.BoxGeometry(0.06, 0.06, 0.42),
+    new THREE.MeshLambertMaterial({ color: 0x111827 })
+  );
+  gBarrel.position.set(0, 0.02, 0.36);
+  const gScope = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.038, 0.038, 0.24, 8),
+    new THREE.MeshLambertMaterial({ color: 0x171d29 })
+  );
+  gScope.rotation.x = Math.PI / 2;
+  gScope.position.set(0, 0.11, 0.05);
+  gScope.visible = false;
+  gun.add(gBody, gBarrel, gScope);
+  heldWeapon.add(gun);
+
+  const rpg = new THREE.Group();
+  const rTube = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.075, 0.09, 0.72, 8),
+    new THREE.MeshLambertMaterial({ color: 0x374151 })
+  );
+  rTube.rotation.x = Math.PI / 2;
+  const rTip = new THREE.Mesh(
+    new THREE.ConeGeometry(0.085, 0.2, 8),
+    new THREE.MeshLambertMaterial({ color: 0xf97316 })
+  );
+  rTip.rotation.x = Math.PI / 2;
+  rTip.position.z = 0.44;
+  rpg.add(rTube, rTip);
+  rpg.visible = false;
+  heldWeapon.add(rpg);
+
+  const nade = new THREE.Mesh(
+    new THREE.SphereGeometry(0.11, 8, 8),
+    new THREE.MeshLambertMaterial({ color: 0x4ade80 })
+  );
+  nade.visible = false;
+  heldWeapon.add(nade);
+
+  g.add(heldWeapon);
+
   g.userData.body = body;
   g.userData.head = head;
+  g.userData.visor = visor;
   g.userData.ring = ring;
+  g.userData.baseBodyColor = teamColor;
+  g.userData.baseHeadColor = headColor;
+  g.userData.baseRingColor = teamColor;
+  g.userData.heldWeapon = heldWeapon;
+  g.userData.heldGun = gun;
+  g.userData.heldGunBody = gBody;
+  g.userData.heldGunBarrel = gBarrel;
+  g.userData.heldGunScope = gScope;
+  g.userData.heldRpg = rpg;
+  g.userData.heldNade = nade;
   return g;
 }
 
 export function setRivalFrozenVisual(mesh, frozen) {
-  const { body, head, ring } = mesh?.userData || {};
+  const {
+    body,
+    head,
+    ring,
+    baseBodyColor = 0xef4444,
+    baseHeadColor = 0xfca5a5,
+    baseRingColor = 0xef4444,
+  } = mesh?.userData || {};
   if (frozen) {
     body?.material?.color?.setHex(0x38bdf8);
     if (body?.material?.emissive) body.material.emissive.setHex(0x0ea5e9);
@@ -208,13 +277,75 @@ export function setRivalFrozenVisual(mesh, frozen) {
     if (head?.material) head.material.emissiveIntensity = 0.35;
     ring?.material?.color?.setHex(0x38bdf8);
   } else {
-    body?.material?.color?.setHex(0xef4444);
+    body?.material?.color?.setHex(baseBodyColor);
     if (body?.material?.emissive) body.material.emissive.setHex(0x000000);
     if (body?.material) body.material.emissiveIntensity = 0;
-    head?.material?.color?.setHex(0xfca5a5);
+    head?.material?.color?.setHex(baseHeadColor);
     if (head?.material?.emissive) head.material.emissive.setHex(0x000000);
     if (head?.material) head.material.emissiveIntensity = 0;
-    ring?.material?.color?.setHex(0xef4444);
+    ring?.material?.color?.setHex(baseRingColor);
+  }
+}
+
+export function setRivalWeaponVisual(mesh, weaponId) {
+  const {
+    heldWeapon,
+    heldGun,
+    heldGunBody,
+    heldGunBarrel,
+    heldGunScope,
+    heldRpg,
+    heldNade,
+  } = mesh?.userData || {};
+  if (!heldWeapon) return;
+  heldGun.visible = false;
+  heldRpg.visible = false;
+  heldNade.visible = false;
+  heldGunScope.visible = false;
+
+  if (weaponId === 'fists') return;
+  if (weaponId === 'rpg') {
+    heldRpg.visible = true;
+    return;
+  }
+  if (weaponId === 'grenade') {
+    heldNade.visible = true;
+    return;
+  }
+
+  heldGun.visible = true;
+  const scales = {
+    smg: [0.85, 0.9, 0.72, 0.68],
+    handgun: [0.8, 0.9, 0.48, 0.55],
+    revolver: [0.9, 1.0, 0.5, 0.65],
+    shotgun: [1.15, 1.0, 1.15, 1.35],
+    marksman: [0.95, 0.9, 1.2, 1.4],
+    sniper: [0.9, 0.85, 1.35, 1.75],
+    lmg: [1.35, 1.25, 1.2, 1.2],
+    ar: [1, 1, 1, 1],
+  };
+  const [bx, by, bz, barrelLen] = scales[weaponId] || scales.ar;
+  heldGunBody.scale.set(bx, by, bz);
+  heldGunBarrel.scale.set(1, 1, barrelLen);
+  heldGunBarrel.position.z = 0.25 * bz + 0.2 * barrelLen;
+  heldGunScope.visible = weaponId === 'sniper' || weaponId === 'marksman';
+}
+
+export function setRivalSlideVisual(mesh, sliding) {
+  const { body, head, visor, heldWeapon } = mesh?.userData || {};
+  if (!body || !head || !visor) return;
+  if (sliding) {
+    body.scale.y = 0.6;
+    body.position.y = 0.6;
+    head.position.y = 1.22;
+    visor.position.y = 1.27;
+    if (heldWeapon) heldWeapon.position.y = 0.72;
+  } else {
+    body.scale.y = 1;
+    body.position.y = 1.0;
+    head.position.y = 1.85;
+    visor.position.y = 1.9;
+    if (heldWeapon) heldWeapon.position.y = 1.08;
   }
 }
 

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { assistLook } from './aim-assist.mjs';
 import { maps, getMap } from './maps/index.mjs';
+import { getSpawnCoords } from './maps/spawns.mjs';
 import { buildArena, createRivalMesh, createViewmodel } from './map.js';
 import { Player } from './player.js';
 import { Bot } from './bot.js';
@@ -11,11 +12,13 @@ import { loadSettings, saveSettings } from './settings.js';
 import { TouchControls } from './touch-controls.js';
 import { AdaptiveQuality } from './adaptive-quality.mjs';
 import { bindLobby } from './lobby.js';
-import { bindArmory } from './armory.mjs';
-import { armoryItems } from './armory.mjs';
+import { bindArmory, armoryItems } from './armory.mjs';
 import { createLoadout } from './weapons.js';
 import { PracticeRange } from './practice-range.js';
-import { isFreezeCheatCombo } from './freeze-cheat.mjs';
+import { isFreezeCheatCombo, createTripleTapDetector } from './freeze-cheat.mjs';
+import { EffectsManager } from './fx.js';
+import { hasLOS, castShot, meleeHit, projectileImpact } from './combat.js';
+import { damageIndicatorAngle, formatMatchStats } from './combat-math.mjs';
 
 const WIN_SCORE = 5;
 
@@ -26,17 +29,21 @@ export class Game {
     this.camera = camera;
 
     this.state = 'menu';
-    this.mode = 'ai'; // 'ai' | 'online'
-    this.aiDifficulty = 'hard'; // 'easy' | 'hard'
+    this.mode = 'ai'; // 'ai' | 'online' | 'range'
+    this.onlineMode = 'teams'; // 'teams' | 'ffa'
+    this.onlineMap = 'sunset';
+    this.myTeam = 'blue';
+    this.roomPlayers = [];
+    this.aiDifficulty = 'hard';
     this.score = { you: 0, enemy: 0 };
     this.round = 0;
-    this.grenades = [];
-    this.tracers = [];
     this._pendingT = null;
     this._inputLockT = null;
     this._stateAcc = 0;
     this._eventSeq = 0;
     this._enemyFrozen = false;
+    this._dmgDirT = null;
+    this.matchStats = this._emptyStats();
     this.settings = loadSettings();
     this.adaptiveQuality = new AdaptiveQuality();
     this.audio = new GameAudio(this.settings.volume);
@@ -54,6 +61,7 @@ export class Game {
       this.hasLOS(from, to)
     );
     this.remote = new RemotePlayer(this.rivalMesh);
+    this.remotes = new Map();
     this.practice = new PracticeRange(scene);
     this.net = new NetClient();
     this._wireNet();
@@ -62,14 +70,24 @@ export class Game {
     this.rewardRoundWin = bindArmory(this.player);
     document.getElementById('btn-practice').addEventListener('click', () => this.startPractice());
     const rangeWeapon = document.getElementById('range-weapon');
-    rangeWeapon.replaceChildren(...armoryItems.filter(item => item.slot !== 'skin').map(item => new Option(item.name, item.key)));
+    rangeWeapon.replaceChildren(
+      ...armoryItems
+        .filter((item) => item.slot !== 'skin')
+        .map((item) => new Option(item.name, item.key))
+    );
     rangeWeapon.addEventListener('change', () => this._selectPracticeWeapon(rangeWeapon.value));
-    document.addEventListener('keydown', event => {
-      if (event.code !== 'KeyT' || event.repeat || this.mode !== 'range' || this.state !== 'playing') return;
+    document.addEventListener('keydown', (event) => {
+      if (event.code !== 'KeyT' || event.repeat || this.mode !== 'range' || this.state !== 'playing') {
+        return;
+      }
       rangeWeapon.selectedIndex = (rangeWeapon.selectedIndex + 1) % rangeWeapon.options.length;
       this._selectPracticeWeapon(rangeWeapon.value);
     });
-    document.getElementById('range-reset').addEventListener('click', () => { this.practice.reset(); this._clearProjectiles(); this.clearTracers(); });
+    document.getElementById('range-reset').addEventListener('click', () => {
+      this.practice.reset();
+      this._clearProjectiles();
+      this.clearTracers();
+    });
     document.getElementById('range-exit').addEventListener('click', () => this.toMenu());
     this.touchControls = new TouchControls(
       document.getElementById('touch-controls'),
@@ -78,16 +96,59 @@ export class Game {
         getSensitivity: () => this.settings.sensitivity,
         onPause: () => this._pauseTouchGame(),
         getLayout: () => this.settings.touchLayout,
-        saveLayout: layout => {
+        saveLayout: (layout) => {
           this.settings = saveSettings({ ...this.settings, touchLayout: layout });
         },
       }
     );
-    this._initEffects();
-    this.player.getAimAssist = (look, dx, dy, fireDrag) => this._assistTouchLook(look, dx, dy, fireDrag);
+    this.fx = new EffectsManager(
+      scene,
+      camera,
+      () => this.effectsQuality,
+      () => this.settings.reducedMotion
+    );
+    this.player.getAimAssist = (look, dx, dy, fireDrag) =>
+      this._assistTouchLook(look, dx, dy, fireDrag);
     this._bindSettings();
     this._bindPause();
     this._bindCheat();
+    this._checkInviteParam();
+  }
+
+  get tracers() {
+    return this.fx.tracers;
+  }
+
+  set tracers(value) {
+    this.fx.tracers = value;
+  }
+
+  get grenades() {
+    return this.fx.grenades;
+  }
+
+  set grenades(value) {
+    this.fx.grenades = value;
+  }
+
+  _emptyStats() {
+    return { shots: 0, hits: 0, headshots: 0, damage: 0, kills: 0 };
+  }
+
+  /** Active opponent entity for single-target helpers & aim assist */
+  get opponent() {
+    if (this.mode !== 'online') return this.bot;
+    for (const r of this.hostileRemotes()) if (r.alive) return r;
+    return this.remote;
+  }
+
+  hostileRemotes() {
+    const list = [];
+    for (const r of this.remotes.values()) {
+      if (this.onlineMode === 'teams' && r.team === this.myTeam) continue;
+      list.push(r);
+    }
+    return list;
   }
 
   _bindCheat() {
@@ -97,6 +158,12 @@ export class Game {
       if (this.mode !== 'ai' && this.mode !== 'online') return;
       event.preventDefault();
       this._toggleFreezeOpponent();
+    });
+    const tripleTap = createTripleTapDetector(1200);
+    document.getElementById('scoreboard')?.addEventListener('pointerdown', () => {
+      if (this.state !== 'playing') return;
+      if (this.mode !== 'ai' && this.mode !== 'online') return;
+      if (tripleTap()) this._toggleFreezeOpponent();
     });
   }
 
@@ -115,6 +182,7 @@ export class Game {
     this._enemyFrozen = false;
     this.bot.setFrozen(false);
     this.remote.setFrozen(false);
+    for (const r of this.remotes.values()) r.setFrozen(false);
     this.player.setFrozen(false);
     document.body.classList.remove('frozen');
   }
@@ -123,38 +191,61 @@ export class Game {
     if (this.mode !== 'online') return;
     if (msg.target === 'other') {
       this._enemyFrozen = Boolean(msg.frozen);
-      this.remote.setFrozen(this._enemyFrozen);
+      const ids = Array.isArray(msg.frozenIds) ? new Set(msg.frozenIds) : null;
+      for (const r of this.remotes.values()) {
+        if (ids ? ids.has(r.id) : this.onlineMode !== 'teams' || r.team !== this.myTeam) {
+          r.setFrozen(this._enemyFrozen);
+        }
+      }
       this.audio.freeze(this._enemyFrozen);
     } else if (msg.target === 'self') {
       const frozen = Boolean(msg.frozen);
       this.player.setFrozen(frozen);
+      if (frozen && this.ui.scope) this.ui.scope.hidden = true;
       document.body.classList.toggle('frozen', frozen);
       this.audio.freeze(frozen);
     }
   }
 
-  /** Active opponent entity for hit tests */
-  get opponent() {
-    return this.mode === 'online' ? this.remote : this.bot;
-  }
-
   _assistTouchLook(look, dx, dy, fireDrag) {
     const p = this.player;
-    if (this.state !== 'playing' || !p.touchActive || p.weapon.type !== 'gun' || this.settings.aimAssist === 'off') return null;
+    if (
+      this.state !== 'playing' ||
+      !p.touchActive ||
+      p.weapon.type !== 'gun' ||
+      this.settings.aimAssist === 'off'
+    ) {
+      return null;
+    }
     const origin = this.camera.position;
     const targets = [];
-    for (const entity of this.mode === 'range' ? this.practice.targets : [this.opponent]) {
+    const pool = this.mode === 'range' ? this.practice.targets : this.mode === 'online' ? this.hostileRemotes() : [this.bot];
+    for (const entity of pool) {
       if (!entity.alive || entity.mesh?.visible === false) continue;
       const point = entity.position.clone();
       point.y += 1.2;
-      const x = point.x - origin.x, y = point.y - origin.y, z = point.z - origin.z;
+      const x = point.x - origin.x;
+      const y = point.y - origin.y;
+      const z = point.z - origin.z;
       const distance = Math.hypot(x, y, z);
       if (distance < 0.5 || distance > Math.min(p.weapon.range, 42)) continue;
-      targets.push({ point, yaw: Math.atan2(-x, -z), pitch: Math.atan2(y, Math.hypot(x, z)) });
+      targets.push({
+        point,
+        yaw: Math.atan2(-x, -z),
+        pitch: Math.atan2(y, Math.hypot(x, z)),
+      });
     }
-    return assistLook({ yaw: look.y, pitch: look.x, dx, dy,
-      zoom: 1 + ((p.weapon.zoom || 1) - 1) * p.ads, level: this.settings.aimAssist,
-      pull: p.aiming || p.shooting || fireDrag, targets, visible: target => this.hasLOS(origin, target.point, 0.02) });
+    return assistLook({
+      yaw: look.y,
+      pitch: look.x,
+      dx,
+      dy,
+      zoom: 1 + ((p.weapon.zoom || 1) - 1) * p.ads,
+      level: this.settings.aimAssist,
+      pull: p.aiming || p.shooting || fireDrag,
+      targets,
+      visible: (target) => this.hasLOS(origin, target.point, 0.02),
+    });
   }
 
   _bindUI() {
@@ -163,6 +254,7 @@ export class Game {
       hud: document.getElementById('hud'),
       scoreYou: document.getElementById('score-you'),
       scoreEnemy: document.getElementById('score-enemy'),
+      youName: document.querySelector('#scoreboard .you .name'),
       enemyName: document.querySelector('#scoreboard .enemy .name'),
       hpFill: document.getElementById('hp-fill'),
       hpNum: document.getElementById('hp-num'),
@@ -175,6 +267,7 @@ export class Game {
       aimButton: document.querySelector('[data-action="aim"]'),
       performance: document.getElementById('performance-readout'),
       hitmarker: document.getElementById('hitmarker'),
+      damageIndicator: document.getElementById('damage-indicator'),
       killFeed: document.getElementById('kill-feed'),
       damageLayer: document.getElementById('damage-layer'),
       roundBanner: document.getElementById('round-banner'),
@@ -184,16 +277,37 @@ export class Game {
       matchEnd: document.getElementById('match-end'),
       matchEndTitle: document.getElementById('match-end-title'),
       matchEndScore: document.getElementById('match-end-score'),
+      matchEndStats: document.getElementById('match-end-stats'),
       pause: document.getElementById('pause'),
       pauseTitle: document.getElementById('pause-title'),
       resumeButton: document.getElementById('btn-resume'),
       abilityHint: document.getElementById('ability-hint'),
       lobbyStatus: document.getElementById('lobby-status'),
       roomCode: document.getElementById('room-code-display'),
+      roomPlayers: document.getElementById('room-players'),
+      copyInvite: document.getElementById('btn-copy-invite'),
+      startOnline: document.getElementById('btn-start-online'),
+      onlineMode: document.getElementById('online-mode'),
+      onlineMap: document.getElementById('online-map'),
       joinInput: document.getElementById('join-code'),
       onlinePanel: document.getElementById('online-panel'),
       netStatus: document.getElementById('net-status'),
     };
+  }
+
+  _checkInviteParam() {
+    try {
+      const code = new URLSearchParams(window.location.search)
+        .get('room')
+        ?.trim()
+        .toUpperCase();
+      if (!code || !/^[A-Z0-9]{4}$/.test(code)) return;
+      this.lobby?.selectOnlineTab?.();
+      if (this.ui.joinInput) this.ui.joinInput.value = code;
+      this.joinOnline();
+    } catch {
+      // Ignore malformed URL query
+    }
   }
 
   _bindSettings() {
@@ -230,7 +344,9 @@ export class Game {
       this.player.controls.pointerSpeed = this.settings.sensitivity;
       this.camera.fov = this.settings.fov;
       this.player.baseFov = this.settings.fov;
-      this.player.reducedMotion = this.settings.reducedMotion || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      this.player.reducedMotion =
+        this.settings.reducedMotion ||
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       this.camera.updateProjectionMatrix();
       this.adaptiveQuality.reset();
       this._applyRenderQuality();
@@ -238,7 +354,16 @@ export class Game {
       document.body.classList.toggle('reduced-motion', this.settings.reducedMotion);
     };
 
-    for (const element of [sensitivity, aimAssist, volume, fov, effects, reducedMotion, autoQuality, showPerformance]) {
+    for (const element of [
+      sensitivity,
+      aimAssist,
+      volume,
+      fov,
+      effects,
+      reducedMotion,
+      autoQuality,
+      showPerformance,
+    ]) {
       element?.addEventListener('input', apply);
       element?.addEventListener('change', apply);
     }
@@ -253,7 +378,8 @@ export class Game {
       this._perfFrames = (this._perfFrames || 0) + 1;
       if (this._perfElapsed >= 1) {
         readout.textContent = `${Math.round(this._perfFrames / this._perfElapsed)} FPS · ${this.renderer.info.render.calls} draws · ${this.renderer.domElement.width}×${this.renderer.domElement.height}`;
-        this._perfElapsed = 0; this._perfFrames = 0;
+        this._perfElapsed = 0;
+        this._perfFrames = 0;
       }
     }
     if (!this.settings.autoQuality) return;
@@ -270,7 +396,7 @@ export class Game {
     const shadows = this.effectsQuality === 'high';
     if (this.renderer.shadowMap.enabled !== shadows) {
       this.renderer.shadowMap.enabled = shadows;
-      this.scene.traverse(object => {
+      this.scene.traverse((object) => {
         const materials = Array.isArray(object.material) ? object.material : [object.material];
         for (const material of materials) if (material) material.needsUpdate = true;
       });
@@ -279,33 +405,6 @@ export class Game {
     status.textContent = this.settings.autoQuality
       ? `Auto quality: ${['performance', 'balanced', 'preferred'][level]}`
       : `Manual quality: ${this.settings.effects}`;
-  }
-
-  _initEffects() {
-    this._up = new THREE.Vector3(0, 1, 0);
-    this._fxGeometry = {
-      bullet: new THREE.CylinderGeometry(0.04, 0.085, 1, 8),
-      trail: new THREE.CylinderGeometry(0.035, 0.065, 1, 6),
-      blast: new THREE.SphereGeometry(1, 12, 12),
-      impact: new THREE.SphereGeometry(1, 6, 6),
-      smoke: new THREE.SphereGeometry(1, 8, 8),
-      shock: new THREE.RingGeometry(0.86, 1, 32),
-      flash: new THREE.PlaneGeometry(2, 2),
-    };
-    this._fxPools = {
-      bullet: [],
-      trail: [],
-      blast: [],
-      impact: [],
-      smoke: [],
-      shock: [],
-      flash: [],
-    };
-    this._projectileGeometry = {
-      rocket: new THREE.CylinderGeometry(0.18, 0.108, 0.7, 10),
-      grenade: new THREE.SphereGeometry(0.15, 8, 8),
-    };
-    this._projectilePools = { rocket: [], grenade: [] };
   }
 
   _bindPause() {
@@ -322,13 +421,17 @@ export class Game {
       this.bot.setDifficulty(diff);
       this.startMatch();
     };
-    bindLobby(startAi);
+    this.lobby = bindLobby(startAi);
     document.getElementById('btn-create').addEventListener('click', () => this.createOnline());
     document.getElementById('btn-join').addEventListener('click', () => this.joinOnline());
+    this.ui.copyInvite?.addEventListener('click', () => this._copyInviteLink());
+    this.ui.startOnline?.addEventListener('click', () => this._hostStartOnlineMatch());
+    this.ui.onlineMode?.addEventListener('change', () => this._sendRoomConfig());
+    this.ui.onlineMap?.addEventListener('change', () => this._sendRoomConfig());
     document.getElementById('btn-rematch').addEventListener('click', () => {
       if (this.mode === 'online') {
         if (this.net.role === 'host') {
-          this.net.send({ type: 'rematch' });
+          this.net.send({ type: 'rematch', mode: this.onlineMode });
           this.startMatch();
         } else {
           this._setLobbyStatus('Waiting for host rematch…');
@@ -384,6 +487,144 @@ export class Game {
     });
   }
 
+  _sendRoomConfig() {
+    if (!this.net.connected || this.net.role !== 'host') return;
+    this.net.send({
+      type: 'room_config',
+      mode: this.ui.onlineMode?.value || 'teams',
+      map: this.ui.onlineMap?.value || 'sunset',
+    });
+  }
+
+  _copyInviteLink() {
+    if (!this.net.code) return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${this.net.code}`;
+    navigator.clipboard
+      ?.writeText(url)
+      .then(() => this._setLobbyStatus(`Copied invite link for ${this.net.code}`))
+      .catch(() => this._setLobbyStatus(url));
+  }
+
+  _hostStartOnlineMatch() {
+    if (!this.net.connected || this.net.role !== 'host') return;
+    if (this.roomPlayers.length < 2) {
+      this._setLobbyStatus('Need at least 2 players to start');
+      return;
+    }
+    this.mode = 'online';
+    const mapChoice = this.ui.onlineMap?.value || this.onlineMap;
+    const payload = {
+      type: 'match_start',
+      mode: this.ui.onlineMode?.value || this.onlineMode,
+    };
+    if (mapChoice && mapChoice !== 'random') payload.map = mapChoice;
+    this.net.send(payload);
+    this.startMatch();
+  }
+
+  _syncRoomPlayers(players = [], meta = {}) {
+    if (Array.isArray(players)) this.roomPlayers = players;
+    if (meta.mode) this.onlineMode = meta.mode;
+    if (meta.map) this.onlineMap = meta.map;
+    const me = this.roomPlayers.find((p) => p.id === this.net.playerId);
+    if (me) {
+      this.myTeam = me.team;
+      this.net.role = me.role;
+    }
+
+    const isHost = this.net.role === 'host';
+    if (this.ui.onlineMode) {
+      this.ui.onlineMode.value = this.onlineMode;
+      this.ui.onlineMode.disabled = Boolean(this.net.code) && !isHost;
+    }
+    if (this.ui.onlineMap) {
+      const displayMap = meta.mapSetting || this.ui.onlineMap.value;
+      if (meta.mapSetting) {
+        this.ui.onlineMap.value = displayMap;
+        this.lobby?.updatePreview?.();
+      }
+      this.ui.onlineMap.disabled = Boolean(this.net.code) && !isHost;
+    }
+
+    if (this.ui.copyInvite) this.ui.copyInvite.hidden = !this.net.code;
+
+    if (this.ui.roomPlayers) {
+      const show = Boolean(this.net.code && this.roomPlayers.length > 0);
+      this.ui.roomPlayers.classList.toggle('hidden', !show);
+      if (show) {
+        const countEl = document.createElement('span');
+        countEl.className = 'room-players-count';
+        countEl.textContent = `PLAYERS ${this.roomPlayers.length}/6 · ${this.onlineMode === 'ffa' ? 'FFA' : 'TEAMS'}`;
+        const chips = this.roomPlayers.map((p) => {
+          const el = document.createElement('span');
+          const teamClass = this.onlineMode === 'teams' ? ` ${p.team}` : '';
+          const hostClass = p.role === 'host' ? ' host' : '';
+          const offClass = p.connected === false ? ' offline' : '';
+          el.className = `player-chip${teamClass}${hostClass}${offClass}`;
+          el.textContent = p.id === this.net.playerId ? `${p.name} (YOU)` : p.name;
+          return el;
+        });
+        this.ui.roomPlayers.replaceChildren(countEl, ...chips);
+      }
+    }
+
+    if (this.ui.startOnline) {
+      this.ui.startOnline.classList.toggle('hidden', !isHost || !this.net.code);
+      this.ui.startOnline.disabled = !isHost || this.roomPlayers.length < 2;
+      this.ui.startOnline.textContent =
+        this.roomPlayers.length >= 2
+          ? `START MATCH (${this.roomPlayers.length}P)`
+          : 'START MATCH (2+)';
+    }
+
+    if (this.mode === 'online' && this.net.playerId) {
+      this._rebuildRemotes();
+    }
+  }
+
+  _rebuildRemotes() {
+    const activeIds = new Set();
+    for (const p of this.roomPlayers) {
+      if (p.id === this.net.playerId) continue;
+      activeIds.add(p.id);
+      const isTeammate = this.onlineMode === 'teams' && p.team === this.myTeam;
+      const color = isTeammate ? 0x3b82f6 : 0xef4444;
+      let r = this.remotes.get(p.id);
+      if (!r || r.team !== p.team) {
+        if (r) r.destroy();
+        const mesh = createRivalMesh(color);
+        this.scene.add(mesh);
+        r = new RemotePlayer(mesh, {
+          id: p.id,
+          name: p.name,
+          team: p.team,
+        });
+        this.remotes.set(p.id, r);
+      } else {
+        r.name = p.name;
+      }
+      if (typeof p.hp === 'number') r.hp = p.hp;
+      if (typeof p.alive === 'boolean') {
+        r.alive = p.alive;
+        r.mesh.visible = p.alive;
+      }
+    }
+    for (const [id, r] of this.remotes) {
+      if (!activeIds.has(id)) {
+        r.destroy();
+        this.remotes.delete(id);
+      }
+    }
+    const first = this.remotes.values().next().value;
+    if (first) this.remote = first;
+  }
+
+  _clearRemotes() {
+    for (const r of this.remotes.values()) r.destroy();
+    this.remotes.clear();
+    this.remote = new RemotePlayer(this.rivalMesh);
+  }
+
   _showInputGate() {
     if (this.touchControls?.supported) return;
     if (this.state !== 'playing' || this.player.isLocked) return;
@@ -421,51 +662,67 @@ export class Game {
         this.ui.roomCode.textContent = msg.code;
         this.ui.roomCode.classList.remove('hidden');
       }
+      this._syncRoomPlayers(msg.players || [], msg);
       this._setLobbyStatus(
         msg.role === 'host'
-          ? `Room ${msg.code} — share code, waiting for rival…`
-          : `Joined ${msg.code} — waiting for host…`
+          ? `Room ${msg.code} — share code or link, click Start when ready (2–6 players).`
+          : `Joined ${msg.code} — waiting for host to start…`
       );
     });
 
-    this.net.on('peer_joined', () => {
-      this._setLobbyStatus('Rival connected! Starting…');
-      // Host starts the match
-      if (this.net.role === 'host') {
-        setTimeout(() => {
-          this.mode = 'online';
-          this.net.send({ type: 'match_start' });
-          this.startMatch();
-        }, 600);
-      }
+    this.net.on('room_update', (msg) => {
+      this._syncRoomPlayers(msg.players || [], msg);
     });
 
-    this.net.on('match_start', () => {
-      if (this.net.role === 'guest') {
+    this.net.on('peer_joined', (msg) => {
+      if (msg.players) this._syncRoomPlayers(msg.players);
+      this._setLobbyStatus(
+        this.net.role === 'host'
+          ? `${this.roomPlayers.length}/6 players ready — click Start Match`
+          : `${this.roomPlayers.length}/6 players — waiting for host…`
+      );
+    });
+
+    this.net.on('match_start', (msg) => {
+      if (this.net.role !== 'host') {
         this.mode = 'online';
+        if (msg.mode) this.onlineMode = msg.mode;
+        if (msg.map) this.onlineMap = msg.map;
+        if (msg.players) this._syncRoomPlayers(msg.players, msg);
         this.startMatch();
       }
     });
 
-    this.net.on('peer_left', () => {
-      this._clearFreeze();
-      this._setLobbyStatus('Rival disconnected');
-      if (this.state === 'playing' || this.state === 'pause' || this.state === 'round_end') {
-        this.showBanner('RIVAL LEFT');
-        this._pendingT = setTimeout(() => this.toMenu(), 1500);
+    this.net.on('peer_left', (msg) => {
+      if (msg.playerId && this.remotes.has(msg.playerId)) {
+        this.remotes.get(msg.playerId).destroy();
+        this.remotes.delete(msg.playerId);
+      }
+      if (msg.remaining < 2) {
+        this._clearFreeze();
+        this._setLobbyStatus('Rival disconnected');
+        if (this.state === 'playing' || this.state === 'pause' || this.state === 'round_end') {
+          this.showBanner('RIVAL LEFT');
+          this._pendingT = setTimeout(() => this.toMenu(), 1500);
+        }
+      } else {
+        this.showBanner('PLAYER LEFT');
       }
     });
 
-    this.net.on('peer_reconnecting', () => {
-      this._pauseForNetwork('RIVAL RECONNECTING');
-      this._setNetStatus('RIVAL RECONNECTING');
-      this.showBanner('RIVAL RECONNECTING');
+    this.net.on('peer_reconnecting', (msg) => {
+      if ((msg.connectedCount ?? 1) < 2) {
+        this._pauseForNetwork('RIVAL RECONNECTING');
+        this._setNetStatus('RIVAL RECONNECTING');
+        this.showBanner('RIVAL RECONNECTING');
+      }
     });
 
-    this.net.on('peer_resumed', () => {
+    this.net.on('peer_resumed', (msg) => {
+      if (msg.players) this._syncRoomPlayers(msg.players);
       this._resumeAfterNetwork();
       this._setNetStatus(this.net.latency === null ? 'ONLINE' : `${this.net.latency} MS`);
-      this.showBanner('RIVAL RECONNECTED');
+      this.showBanner('PLAYER RECONNECTED');
     });
 
     this.net.on('reconnecting', ({ attempt }) => {
@@ -482,11 +739,12 @@ export class Game {
         this.player.hp = msg.hp;
         this.player.alive = msg.hp > 0;
       }
+      if (msg.players) this._syncRoomPlayers(msg.players, msg);
       if (msg.frozen) {
         const selfFrozen = Boolean(msg.frozen.self);
         const enemyFrozen = Boolean(msg.frozen.enemy);
         this._enemyFrozen = enemyFrozen;
-        this.remote.setFrozen(enemyFrozen);
+        for (const r of this.hostileRemotes()) r.setFrozen(enemyFrozen);
         this.player.setFrozen(selfFrozen);
         document.body.classList.toggle('frozen', selfFrozen);
       }
@@ -515,20 +773,26 @@ export class Game {
 
     this.net.on('state', (msg) => {
       if (this.mode !== 'online') return;
-      this.remote.applyState(msg);
+      const target = (msg.fromId && this.remotes.get(msg.fromId)) || this.remote;
+      target?.applyState(msg);
     });
 
     this.net.on('melee', (msg) => this._onNetMelee(msg));
     this.net.on('nade', (msg) => this._onNetNade(msg));
     this.net.on('damage', (msg) => this._onNetDamage(msg));
     this.net.on('damage_ack', (msg) => this._onNetDamageAck(msg));
+    this.net.on('player_killed', (msg) => this._onNetPlayerKilled(msg));
     this.net.on('freeze_state', (msg) => this._onNetFreezeState(msg));
     this.net.on('shot_fx', (msg) => this._onNetShotFx(msg));
+    this.net.on('round_sync', (msg) => this._applyRoundSpawns(msg));
     this.net.on('round_start', (msg) => this._onNetRoundStart(msg));
     this.net.on('round_result', (msg) => this._onNetRoundResult(msg));
-    this.net.on('rematch', () => {
-      if (this.net.role === 'guest') {
+    this.net.on('rematch', (msg) => {
+      if (this.net.role !== 'host') {
         this.mode = 'online';
+        if (msg.mode) this.onlineMode = msg.mode;
+        if (msg.map) this.onlineMap = msg.map;
+        if (msg.players) this._syncRoomPlayers(msg.players, msg);
         this.startMatch();
       }
     });
@@ -585,7 +849,10 @@ export class Game {
       this.audio.resume().catch(() => {});
       this._setLobbyStatus('Connecting…');
       await this.net.connect();
-      this.net.createRoom();
+      this.net.createRoom({
+        mode: this.ui.onlineMode?.value || 'teams',
+        map: this.ui.onlineMap?.value || 'sunset',
+      });
     } catch (e) {
       this._setLobbyStatus(e.message || 'Server offline — run npm start');
     }
@@ -616,6 +883,11 @@ export class Game {
       clearTimeout(this._inputLockT);
       this._inputLockT = null;
     }
+    if (this._dmgDirT) {
+      clearTimeout(this._dmgDirT);
+      this._dmgDirT = null;
+    }
+    this.ui.damageIndicator?.classList.add('hidden');
   }
 
   toMenu() {
@@ -631,29 +903,43 @@ export class Game {
     this.mode = 'ai';
     this.player.unlock();
     this._clearProjectiles();
+    this._clearRemotes();
+    this.roomPlayers = [];
     if (this.net.connected) this.net.leave();
+    if (this.ui.copyInvite) this.ui.copyInvite.hidden = true;
+    if (this.ui.roomPlayers) this.ui.roomPlayers.classList.add('hidden');
+    if (this.ui.startOnline) this.ui.startOnline.classList.add('hidden');
+    if (this.ui.onlineMode) this.ui.onlineMode.disabled = false;
+    if (this.ui.onlineMap) this.ui.onlineMap.disabled = false;
     this.ui.menu.classList.remove('hidden');
     this.ui.hud.classList.add('hidden');
     this.ui.pause.classList.add('hidden');
     this.ui.matchEnd.classList.add('hidden');
     this.ui.roundEnd.classList.add('hidden');
-    if (this.ui.roomCode) {
-      this.ui.roomCode.textContent = '----';
-    }
+    if (this.ui.roomCode) this.ui.roomCode.textContent = '----';
     this._setLobbyStatus('');
     this._setNetStatus('');
     this.rivalMesh.visible = true;
   }
 
   startMatch() {
-    const map = document.getElementById('ai-map').value;
+    const aiMap = document.getElementById('ai-map').value;
     this.practice.group.visible = false;
     document.getElementById('range-panel').hidden = this.mode !== 'range';
-    this.arena.select(this.mode === 'range' ? 'range' : this.mode !== 'ai' ? 'sunset' : map === 'random' ? maps[Math.floor(Math.random() * maps.length)].id : map);
+    const chosenMap =
+      this.mode === 'range'
+        ? 'range'
+        : this.mode === 'online'
+          ? this.onlineMap || 'sunset'
+          : aiMap === 'random'
+            ? maps[Math.floor(Math.random() * maps.length)].id
+            : aiMap;
+    this.arena.select(chosenMap);
     this._focusPaused = false;
     this._clearFreeze();
     this._clearPending();
     this._networkPaused = false;
+    this.matchStats = this._emptyStats();
     if (this.ui.resumeButton) this.ui.resumeButton.disabled = false;
     this.score = { you: 0, enemy: 0 };
     this.round = 0;
@@ -664,12 +950,26 @@ export class Game {
     this.ui.pause.classList.add('hidden');
     this.ui.roundEnd.classList.add('hidden');
     this.ui.hud.classList.remove('hidden');
-    if (this.ui.enemyName) {
-      if (this.mode === 'online') {
-        this.ui.enemyName.textContent = 'PLAYER';
-      } else {
+    if (this.mode === 'online') {
+      this.rivalMesh.visible = false;
+      this._rebuildRemotes();
+      if (this.ui.youName) {
+        this.ui.youName.textContent =
+          this.onlineMode === 'teams' ? this.myTeam.toUpperCase() : 'YOU';
+      }
+      if (this.ui.enemyName) {
         this.ui.enemyName.textContent =
-          this.aiDifficulty === 'easy' ? 'EASY' : 'HARD';
+          this.onlineMode === 'teams'
+            ? this.myTeam === 'blue'
+              ? 'RED'
+              : 'BLUE'
+            : 'LEAD';
+      }
+    } else {
+      this.rivalMesh.visible = true;
+      if (this.ui.youName) this.ui.youName.textContent = 'YOU';
+      if (this.ui.enemyName) {
+        this.ui.enemyName.textContent = this.aiDifficulty === 'easy' ? 'EASY' : 'HARD';
       }
     }
     if (this.mode === 'ai') {
@@ -680,13 +980,30 @@ export class Game {
 
     if (this.mode === 'online' && this.net.role === 'host') {
       this.startRound();
-      // Notify guest of round (startRound sends)
     } else if (this.mode === 'online' && this.net.role === 'guest') {
-      // Wait for host round_start — but still show HUD
       this.state = 'playing';
-      // Guest will get round_start almost immediately
     } else {
       this.startRound();
+    }
+  }
+
+  _applyRoundSpawns(msg) {
+    if (msg.map && msg.map !== this.arena.id) {
+      this.onlineMap = msg.map;
+      this.arena.select(msg.map);
+    }
+    if (msg.mode) this.onlineMode = msg.mode;
+    if (msg.players) this._syncRoomPlayers(msg.players, msg);
+    const mapData = getMap(this.arena.id);
+    if (msg.spawns && this.net.playerId && Number.isInteger(msg.spawns[this.net.playerId])) {
+      const [x, y, z] = getSpawnCoords(mapData, msg.spawns[this.net.playerId]);
+      this.player.spawn(new THREE.Vector3(x, y, z));
+    }
+    for (const [id, r] of this.remotes) {
+      if (msg.spawns && Number.isInteger(msg.spawns[id])) {
+        const [x, y, z] = getSpawnCoords(mapData, msg.spawns[id]);
+        r.spawn(new THREE.Vector3(x, y, z));
+      }
     }
   }
 
@@ -699,36 +1016,23 @@ export class Game {
     this.clearTracers();
 
     const swap = this.round % 2 === 0;
-    // Host always uses "player" spawn side mapping: host at blue pad first round
-    let pSpawn;
-    let eSpawn;
-    if (this.mode === 'online') {
-      if (this.net.role === 'host') {
-        pSpawn = swap ? this.arena.spawns.enemy.clone() : this.arena.spawns.player.clone();
-        eSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
-      } else {
-        // guest opposite of host
-        pSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
-        eSpawn = swap ? this.arena.spawns.enemy.clone() : this.arena.spawns.player.clone();
-      }
-    } else {
-      pSpawn = swap ? this.arena.spawns.enemy.clone() : this.arena.spawns.player.clone();
-      eSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
-    }
+    const pSpawn = swap ? this.arena.spawns.enemy.clone() : this.arena.spawns.player.clone();
+    const eSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
 
     this.player.spawn(pSpawn);
 
     if (this.mode === 'online') {
-      this.remote.spawn(eSpawn);
+      this.rivalMesh.visible = false;
+      this._rebuildRemotes();
       if (this.net.role === 'host') {
-        this.net.send({
-          type: 'round_start',
-          round: this.round,
-          score: this.score,
-        });
+        const payload = { type: 'round_start', round: this.round };
+        const mapChoice = this.ui.onlineMap?.value;
+        if (mapChoice && mapChoice !== 'random') payload.map = mapChoice;
+        this.net.send(payload);
       }
     } else {
-      this.bot.spawn(eSpawn);
+      this.rivalMesh.visible = true;
+      this.bot.spawn(eSpawn, this.arena.id);
     }
 
     this.ui.roundEnd.classList.add('hidden');
@@ -753,34 +1057,52 @@ export class Game {
 
   _selectPracticeWeapon(key) {
     if (this.mode !== 'range') return;
-    const item = armoryItems.find(item => item.key === key && item.slot !== 'skin');
+    const item = armoryItems.find((item) => item.key === key && item.slot !== 'skin');
     if (!item) return;
-    this.player.loadout = createLoadout({ ...this.player.armory, [item.slot]: item.isDefault ? null : key });
+    this.player.loadout = createLoadout({
+      ...this.player.armory,
+      [item.slot]: item.isDefault ? null : key,
+    });
     this.player.switchSlot(item.slot);
     this.player.setTouchActive(this.touchControls.supported);
     this._updateHUD();
-    if (!this.touchControls.supported && this.state === 'pause') { this._focusPaused = false; this._requestInputLock(); }
+    if (!this.touchControls.supported && this.state === 'pause') {
+      this._focusPaused = false;
+      this._requestInputLock();
+    }
   }
 
   _onNetRoundStart(msg) {
-    if (this.net.role !== 'guest') return;
+    if (this.net.role === 'host') return;
     this._networkPaused = false;
     this._clearFreeze();
     this.mode = 'online';
+    this.rivalMesh.visible = false;
     this.round = msg.round || this.round + 1;
+    if (msg.mode) this.onlineMode = msg.mode;
+    if (msg.map) {
+      this.onlineMap = msg.map;
+      this.arena.select(msg.map);
+    }
+    if (msg.players) this._syncRoomPlayers(msg.players, msg);
     if (msg.score) {
-      this.score = { you: msg.score.enemy, enemy: msg.score.you };
+      this.score =
+        this.onlineMode === 'teams' && this.myTeam === 'blue'
+          ? { you: msg.score.you, enemy: msg.score.enemy }
+          : { you: msg.score.enemy, enemy: msg.score.you };
     }
     this._updateScore();
     this.state = 'playing';
     this._clearProjectiles();
     this.clearTracers();
 
-    const swap = this.round % 2 === 0;
-    const pSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
-    const eSpawn = swap ? this.arena.spawns.enemy.clone() : this.arena.spawns.player.clone();
-    this.player.spawn(pSpawn);
-    this.remote.spawn(eSpawn);
+    this._applyRoundSpawns(msg);
+    if (!msg.spawns) {
+      const swap = this.round % 2 === 0;
+      const pSpawn = swap ? this.arena.spawns.player.clone() : this.arena.spawns.enemy.clone();
+      this.player.spawn(pSpawn);
+    }
+
     this.ui.menu.classList.add('hidden');
     this.ui.hud.classList.remove('hidden');
     this.ui.roundEnd.classList.add('hidden');
@@ -795,6 +1117,19 @@ export class Game {
     el.textContent = text;
     el.classList.remove('hidden');
     setTimeout(() => el.classList.add('hidden'), 1400);
+  }
+
+  showDamageDirection(attackerPos) {
+    const el = this.ui.damageIndicator;
+    if (!el || !attackerPos) return;
+    const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    euler.setFromQuaternion(this.camera.quaternion);
+    const angle = damageIndicatorAngle(euler.y, this.player.position, attackerPos);
+    if (angle === null) return;
+    el.style.setProperty('--dmg-angle', `${angle.toFixed(1)}deg`);
+    el.classList.remove('hidden');
+    clearTimeout(this._dmgDirT);
+    this._dmgDirT = setTimeout(() => el.classList.add('hidden'), 520);
   }
 
   _updateScore() {
@@ -832,11 +1167,15 @@ export class Game {
       }
     });
 
-    if (w.id === 'fists') {
+    if (!p.alive && this.mode === 'online' && this.state === 'playing') {
+      this.ui.abilityHint.textContent = 'ELIMINATED · SPECTATING';
+      this.ui.abilityHint.classList.remove('hidden');
+    } else if (w.id === 'fists') {
       this.ui.abilityHint.textContent = 'FISTS · DOUBLE JUMP';
       this.ui.abilityHint.classList.remove('hidden');
     } else if (w.id === 'grenade') {
-      this.ui.abilityHint.textContent = w.cd > 0 ? `GRENADE CD ${w.cd.toFixed(1)}s` : 'GRENADE READY';
+      this.ui.abilityHint.textContent =
+        w.cd > 0 ? `GRENADE CD ${w.cd.toFixed(1)}s` : 'GRENADE READY';
       this.ui.abilityHint.classList.remove('hidden');
     } else if (w.id === 'rpg') {
       this.ui.abilityHint.textContent = 'RPG · IMPACT SPLASH DAMAGE';
@@ -853,7 +1192,10 @@ export class Game {
 
     this.ui.crosshair.classList.toggle('spread', p.sprinting || p.sliding);
     this.ui.crosshair.classList.toggle('aiming', p.ads > 0.5);
-    this.ui.crosshair.classList.toggle('assisted', p.touchActive && p.assistUntil > performance.now());
+    this.ui.crosshair.classList.toggle(
+      'assisted',
+      p.touchActive && p.assistUntil > performance.now()
+    );
     const scoped = w.id === 'sniper' && p.ads > 0.9;
     this.ui.scope.hidden = !scoped;
     this.ui.aimButton.setAttribute('aria-pressed', String(p.aiming));
@@ -920,19 +1262,14 @@ export class Game {
   }
 
   _vec(o) {
-    if (
-      !o ||
-      !Number.isFinite(o.x) ||
-      !Number.isFinite(o.y) ||
-      !Number.isFinite(o.z)
-    ) {
+    if (!o || !Number.isFinite(o.x) || !Number.isFinite(o.y) || !Number.isFinite(o.z)) {
       return null;
     }
     return new THREE.Vector3(o.x, o.y, o.z);
   }
 
   _sendState() {
-    if (this.mode !== 'online' || !this.net.connected) return;
+    if (this.mode !== 'online' || !this.net.connected || this.player.frozen) return;
     const euler = new THREE.Euler(0, 0, 0, 'YXZ');
     euler.setFromQuaternion(this.camera.quaternion);
     this.net.send({
@@ -942,6 +1279,8 @@ export class Game {
       z: this.player.position.z,
       yaw: euler.y,
       slot: this.player.slot,
+      sliding: this.player.sliding,
+      weaponId: this.player.weapon.id,
       hp: this.player.hp,
       alive: this.player.alive,
     });
@@ -952,15 +1291,9 @@ export class Game {
     const dir = this._vec(msg.dir);
     const muzzle = msg.muzzle ? this._vec(msg.muzzle) : origin;
     if (!origin || !dir || !muzzle || dir.lengthSq() < 0.0001) return;
-    this._spawnTracer(
-      origin,
-      dir,
-      msg.color || 0xef4444,
-      msg.stopDist || 40,
-      muzzle
-    );
+    this.fx.spawnTracer(origin, dir, msg.color || 0xef4444, msg.stopDist || 40, muzzle);
     if (msg.impact) {
-      this._spawnImpact(
+      this.fx.spawnImpact(
         origin.clone().add(dir.clone().normalize().multiplyScalar(msg.stopDist)),
         0xfca5a5
       );
@@ -977,7 +1310,7 @@ export class Game {
     const pos = this._vec(msg.pos);
     const vel = this._vec(msg.vel);
     if (!pos || !vel) return;
-    this.grenades.push({
+    this.fx.grenades.push({
       pos,
       vel,
       damage: msg.damage,
@@ -1005,23 +1338,71 @@ export class Game {
     this.player.alive = this.player.hp > 0;
     if (!this.player.alive) this.player.velocity.set(0, 0, 0);
     this.hurtVignette();
+    if (msg.attackerPos) this.showDamageDirection(msg.attackerPos);
     this.audio.hurt();
   }
 
   _onNetDamageAck(msg) {
     if (msg.target !== 'other' || !Number.isFinite(msg.hp)) return;
-    this.remote.hp = Math.max(0, Math.min(this.remote.maxHp, msg.hp));
-    this.remote.alive = this.remote.hp > 0;
-    this.remote.mesh.visible = this.remote.alive;
+    const remote = (msg.targetId && this.remotes.get(msg.targetId)) || this.remote;
+    if (remote) {
+      remote.hp = Math.max(0, Math.min(remote.maxHp, msg.hp));
+      remote.alive = remote.hp > 0;
+      remote.mesh.visible = remote.alive;
+    }
+    this.matchStats.hits++;
+    if (msg.head) this.matchStats.headshots++;
+    this.matchStats.damage += msg.damage || 0;
     if (msg.dead) {
       this.flashHitmarker(true);
       this.audio.hit(true);
     }
   }
 
+  _onNetPlayerKilled(msg) {
+    if (msg.killerId === this.net.playerId) this.matchStats.kills++;
+    const isEnemyKill =
+      msg.victimId === this.net.playerId ||
+      (this.onlineMode === 'teams' && msg.victimTeam === this.myTeam);
+    this.addKillFeed(
+      msg.killerId === this.net.playerId ? 'YOU' : msg.killerName,
+      msg.victimId === this.net.playerId ? 'YOU' : msg.victimName,
+      msg.weapon,
+      isEnemyKill
+    );
+  }
+
   _onNetRoundResult(msg) {
     if (msg.score) this.score = { ...msg.score };
-    this._applyRoundEnd(msg.winner === 'self', msg.weapon || 'UNKNOWN', this.score);
+    if (msg.players) this._syncRoomPlayers(msg.players, msg);
+    this._applyRoundEnd(
+      msg.winner === 'self',
+      msg.weapon || 'UNKNOWN',
+      this.score,
+      msg.winnerName
+    );
+  }
+
+  _updateSpectator(dt) {
+    let target = null;
+    for (const r of this.remotes.values()) {
+      if (r.alive && (this.onlineMode !== 'teams' || r.team === this.myTeam)) {
+        target = r;
+        break;
+      }
+    }
+    if (!target) {
+      for (const r of this.remotes.values()) {
+        if (r.alive) {
+          target = r;
+          break;
+        }
+      }
+    }
+    if (!target) return;
+    const desired = target.position.clone().add(new THREE.Vector3(0, 4.2, 6));
+    this.camera.position.lerp(desired, Math.min(1, 5 * dt));
+    this.camera.lookAt(target.position.x, target.position.y + 1.3, target.position.z);
   }
 
   // ── Main loop ────────────────────────────────────────
@@ -1029,20 +1410,21 @@ export class Game {
   update(dt, now) {
     this.player.controls.pointerSpeed = this.player.frozen
       ? 0
-      : this.settings.sensitivity / (1 + ((this.player.weapon.zoom || 1) - 1) * this.player.ads * 0.65);
+      : this.settings.sensitivity /
+        (1 + ((this.player.weapon.zoom || 1) - 1) * this.player.ads * 0.65);
     if (this.state !== 'playing') {
-      this._updateTracers(dt);
-      if (this.mode === 'online') this.remote.update(dt);
+      this.fx.updateTracers(dt);
+      if (this.mode === 'online') {
+        for (const r of this.remotes.values()) r.update(dt);
+      }
       return;
     }
 
-    // Local player
     const pAct = this.player.update(dt, now, {
       onDoubleJump: () => this.showBanner('DOUBLE JUMP'),
     });
     this._handlePlayerEvents(pAct.events);
 
-    // Network state stream
     this._stateAcc += dt;
     if (this._stateAcc >= 0.05) {
       this._stateAcc = 0;
@@ -1050,7 +1432,8 @@ export class Game {
     }
 
     if (this.mode === 'online') {
-      this.remote.update(dt);
+      for (const r of this.remotes.values()) r.update(dt);
+      if (!this.player.alive) this._updateSpectator(dt);
       this._resolveLocalActionsOnline(pAct);
     } else if (this.mode === 'range') {
       this._resolvePractice(pAct, dt);
@@ -1059,7 +1442,7 @@ export class Game {
     }
 
     this._updateGrenades(dt);
-    this._updateTracers(dt);
+    this.fx.updateTracers(dt);
     this._updateHUD();
   }
 
@@ -1072,13 +1455,18 @@ export class Game {
     );
 
     for (const s of pAct.shots) {
+      this.matchStats.shots++;
       this.audio.shoot(s.weaponId);
-      const result = this._castShot(s, this.bot);
-      this._spawnTracer(s.origin, s.dir, 0x67e8f9, result.stopDist, s.muzzle);
-      this._spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
+      const result = castShot(this.arena.colliders, s, this.bot);
+      this.fx.spawnTracer(s.origin, s.dir, 0x67e8f9, result.stopDist, s.muzzle);
+      this.fx.spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
       if (result.hitTarget && this.bot.alive) {
         const dmg = Math.round(s.damage * (result.head ? s.headMult : 1));
+        this.matchStats.hits++;
+        if (result.head) this.matchStats.headshots++;
+        this.matchStats.damage += dmg;
         const dead = this.bot.takeDamage(dmg);
+        if (dead) this.matchStats.kills++;
         this.flashHitmarker(dead);
         this.audio.hit(dead);
         this.showDamageNumber(result.head, dmg);
@@ -1088,9 +1476,12 @@ export class Game {
 
     if (pAct.melee && this.bot.alive) {
       this.audio.melee();
-      if (this._meleeHit(pAct.melee, this.bot)) {
+      if (meleeHit(this.arena.colliders, pAct.melee, this.bot)) {
         const dmg = pAct.melee.damage;
+        this.matchStats.hits++;
+        this.matchStats.damage += dmg;
         const dead = this.bot.takeDamage(dmg);
+        if (dead) this.matchStats.kills++;
         this.flashHitmarker(dead);
         this.audio.hit(dead);
         this.showDamageNumber(false, dmg);
@@ -1100,13 +1491,14 @@ export class Game {
 
     for (const s of bAct.shots) {
       this.audio.shoot(s.weaponId || 'ar', true);
-      const result = this._castShot(s, this.player);
-      this._spawnTracer(s.origin, s.dir, 0xef4444, result.stopDist);
-      this._spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
+      const result = castShot(this.arena.colliders, s, this.player);
+      this.fx.spawnTracer(s.origin, s.dir, 0xef4444, result.stopDist);
+      this.fx.spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
       if (result.hitTarget && this.player.alive) {
         const dmg = Math.round(s.damage * (result.head ? s.headMult : 1));
         const dead = this.player.takeDamage(dmg);
         this.hurtVignette();
+        this.showDamageDirection(this.bot.position);
         this.audio.hurt();
         if (dead) this._onKill(false, s.weapon);
       }
@@ -1114,9 +1506,10 @@ export class Game {
 
     if (bAct.melee && this.player.alive) {
       this.audio.melee(true);
-      if (this._meleeHit(bAct.melee, this.player)) {
+      if (meleeHit(this.arena.colliders, bAct.melee, this.player)) {
         const dead = this.player.takeDamage(bAct.melee.damage);
         this.hurtVignette();
+        this.showDamageDirection(this.bot.position);
         this.audio.hurt();
         if (dead) this._onKill(false, bAct.melee.weapon);
       }
@@ -1125,12 +1518,12 @@ export class Game {
     for (const n of pAct.nades) {
       if (n.weaponId === 'rpg') this.audio.shoot('rpg');
       else this.audio.throw();
-      this.grenades.push({ ...n, age: 0, ownerIsMe: true });
+      this.fx.grenades.push({ ...n, age: 0, ownerIsMe: true });
     }
     for (const n of bAct.nades) {
       if (n.weaponId === 'rpg') this.audio.shoot('rpg', true);
       else this.audio.throw(true);
-      this.grenades.push({ ...n, age: 0, ownerIsMe: false });
+      this.fx.grenades.push({ ...n, age: 0, ownerIsMe: false });
     }
   }
 
@@ -1138,40 +1531,48 @@ export class Game {
     this.practice.update(dt);
     for (const shot of actions.shots) {
       this.practice.shots++;
-      let result = this._castShot(shot, null), hitTarget = null;
-      for (const target of this.practice.targets) {
-        const hit = this._castShot(shot, target);
-        if (hit.hitTarget && hit.stopDist < result.stopDist) { result = hit; hitTarget = target; }
-      }
+      const result = castShot(this.arena.colliders, shot, this.practice.targets);
       this.audio.shoot(shot.weaponId);
-      this._spawnTracer(shot.origin, shot.dir, 0x67e8f9, result.stopDist, shot.muzzle);
-      this._spawnImpact(result.point, result.hitTarget ? 0xff9b88 : 0xfef3c7);
+      this.fx.spawnTracer(shot.origin, shot.dir, 0x67e8f9, result.stopDist, shot.muzzle);
+      this.fx.spawnImpact(result.point, result.hitTarget ? 0xff9b88 : 0xfef3c7);
       const damage = Math.round(shot.damage * (result.head ? shot.headMult : 1));
-      this.practice.record(hitTarget, damage, result.head);
-      if (hitTarget) { this.flashHitmarker(false); this.audio.hit(); this.showDamageNumber(result.head, damage); }
+      this.practice.record(result.target, damage, result.head);
+      if (result.target) {
+        this.flashHitmarker(false);
+        this.audio.hit();
+        this.showDamageNumber(result.head, damage);
+      }
     }
     if (actions.melee) {
       this.practice.shots++;
       this.audio.melee();
-      const target = this.practice.targets.find(target => this._meleeHit(actions.melee, target));
+      const target = meleeHit(this.arena.colliders, actions.melee, this.practice.targets);
       this.practice.record(target, actions.melee.damage);
-      if (target) { this.flashHitmarker(false); this.showDamageNumber(false, actions.melee.damage); }
+      if (target) {
+        this.flashHitmarker(false);
+        this.showDamageNumber(false, actions.melee.damage);
+      }
     }
-    for (const n of actions.nades) { this.practice.shots++; this.practice.started = true; this.audio.shoot(n.weaponId); this.grenades.push({ ...n, age: 0, ownerIsMe: true }); }
+    for (const n of actions.nades) {
+      this.practice.shots++;
+      this.practice.started = true;
+      this.audio.shoot(n.weaponId);
+      this.fx.grenades.push({ ...n, age: 0, ownerIsMe: true });
+    }
     document.getElementById('range-stats').textContent = this.practice.summary;
   }
 
   _resolveLocalActionsOnline(pAct) {
-    const opp = this.remote;
+    const targets = this.hostileRemotes();
 
     for (const s of pAct.shots) {
+      this.matchStats.shots++;
       const eventId = this._nextEventId('shot');
       this.audio.shoot(s.weaponId);
-      const result = this._castShot(s, opp);
-      this._spawnTracer(s.origin, s.dir, 0x67e8f9, result.stopDist, s.muzzle);
-      this._spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
+      const result = castShot(this.arena.colliders, s, targets);
+      this.fx.spawnTracer(s.origin, s.dir, 0x67e8f9, result.stopDist, s.muzzle);
+      this.fx.spawnImpact(result.point, result.hitTarget ? 0xf87171 : 0xfef3c7);
 
-      // Tell peer to draw our tracer
       this.net.send({
         type: 'shot_fx',
         origin: this._packVec(s.origin),
@@ -1184,7 +1585,7 @@ export class Game {
         impact: Boolean(result.point),
       });
 
-      if (result.hitTarget && opp.alive) {
+      if (result.hitTarget && result.target?.alive) {
         const dmg = Math.round(s.damage * (result.head ? s.headMult : 1));
         this.flashHitmarker(false);
         this.audio.hit(false);
@@ -1197,14 +1598,16 @@ export class Game {
           weaponId: s.weaponId,
           eventId,
           target: 'other',
+          targetId: result.target.id,
         });
       }
     }
 
-    if (pAct.melee && opp.alive) {
+    if (pAct.melee) {
       const eventId = this._nextEventId('melee');
       this.audio.melee();
-      if (this._meleeHit(pAct.melee, opp)) {
+      const hitTarget = meleeHit(this.arena.colliders, pAct.melee, targets);
+      if (hitTarget) {
         const dmg = pAct.melee.damage;
         this.flashHitmarker(false);
         this.audio.hit(false);
@@ -1223,6 +1626,7 @@ export class Game {
           weaponId: pAct.melee.weaponId,
           eventId,
           target: 'other',
+          targetId: hitTarget.id,
         });
       }
     }
@@ -1231,7 +1635,7 @@ export class Game {
       const eventId = this._nextEventId(n.kind === 'rocket' ? 'rocket' : 'nade');
       if (n.weaponId === 'rpg') this.audio.shoot('rpg');
       else this.audio.throw();
-      this.grenades.push({ ...n, age: 0, ownerIsMe: true, eventId });
+      this.fx.grenades.push({ ...n, age: 0, ownerIsMe: true, eventId });
       this.net.send({
         type: 'nade',
         pos: this._packVec(n.pos),
@@ -1251,293 +1655,22 @@ export class Game {
     }
   }
 
-  _castShot(shot, target) {
-    const maxRange = shot.range ?? 120;
-    const wallDist = this._wallDistance(shot.origin, shot.dir, maxRange);
-
-    let targetDist = Infinity;
-    let head = false;
-    let targetPoint = null;
-
-    if (target && target.alive) {
-      const boxes = target.getHitboxes();
-      const ray = new THREE.Ray(shot.origin, shot.dir);
-      const tmp = new THREE.Vector3();
-
-      const headPt = ray.intersectBox(boxes.head, tmp);
-      if (headPt) {
-        const d = headPt.distanceTo(shot.origin);
-        if (d <= maxRange && d < targetDist) {
-          targetDist = d;
-          head = true;
-          targetPoint = headPt.clone();
-        }
-      }
-      const bodyPt = ray.intersectBox(boxes.body, tmp);
-      if (bodyPt) {
-        const d = bodyPt.distanceTo(shot.origin);
-        if (d <= maxRange && d < targetDist) {
-          targetDist = d;
-          head = false;
-          targetPoint = bodyPt.clone();
-        }
-      }
-    }
-
-    if (targetDist < Infinity && targetDist < wallDist - 0.02) {
-      return { hitTarget: true, head, point: targetPoint, stopDist: targetDist };
-    }
-    return {
-      hitTarget: false,
-      head: false,
-      point:
-        wallDist < maxRange
-          ? shot.origin.clone().add(shot.dir.clone().normalize().multiplyScalar(wallDist))
-          : null,
-      stopDist: Math.min(wallDist, maxRange),
-    };
-  }
-
-  _wallDistance(origin, dir, maxDist) {
-    const ray = new THREE.Ray(origin, dir.clone().normalize());
-    let best = maxDist;
-    const tmp = new THREE.Vector3();
-    for (const c of this.arena.colliders) {
-      if (c.containsPoint(origin)) continue;
-      const hit = ray.intersectBox(c, tmp);
-      if (!hit) continue;
-      const d = origin.distanceTo(hit);
-      if (d < 0.08) continue;
-      if (d < best) best = d;
-    }
-    return best;
-  }
-
   hasLOS(from, to, epsilon = 0.15) {
-    const delta = to.clone().sub(from);
-    const dist = delta.length();
-    if (dist < 0.01) return true;
-    const dir = delta.normalize();
-    return this._wallDistance(from, dir, dist) >= dist - epsilon;
-  }
-
-  _meleeHit(melee, target) {
-    if (!target.alive) return false;
-    const chest = target.position.clone().add(new THREE.Vector3(0, 1, 0));
-    const to = chest.clone().sub(melee.origin);
-    const dist = to.length();
-    if (dist > melee.range) return false;
-    if (to.clone().normalize().dot(melee.dir) < 0.35) return false;
-    if (!this.hasLOS(melee.origin, chest, 0.2)) return false;
-    return true;
-  }
-
-  _acquireFx(kind, color) {
-    const pool = this._fxPools[kind];
-    let mesh = pool.pop();
-    if (!mesh) {
-      const material = new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 1,
-        blending: ['bullet', 'blast', 'shock'].includes(kind) ? THREE.AdditiveBlending : THREE.NormalBlending,
-        side: ['blast', 'shock'].includes(kind) ? THREE.DoubleSide : THREE.FrontSide,
-        depthTest: kind !== 'flash',
-        depthWrite: false,
-      });
-      mesh = new THREE.Mesh(this._fxGeometry[kind], material);
-    }
-    mesh.material.color.setHex(color);
-    mesh.material.opacity = 1;
-    mesh.visible = true;
-    mesh.scale.set(1, 1, 1);
-    mesh.rotation.set(0, 0, 0);
-    this.scene.add(mesh);
-    return mesh;
-  }
-
-  _releaseFx(mesh, kind) {
-    mesh.removeFromParent();
-    mesh.visible = false;
-    this._fxPools[kind].push(mesh);
-  }
-
-  _acquireProjectile(kind, color, radius) {
-    const poolKind = kind === 'rocket' ? 'rocket' : 'grenade';
-    let mesh = this._projectilePools[poolKind].pop();
-    if (!mesh) {
-      mesh = new THREE.Mesh(
-        this._projectileGeometry[poolKind],
-        new THREE.MeshBasicMaterial({ color })
-      );
-    }
-    mesh.material.color.setHex(color);
-    const baseRadius = poolKind === 'rocket' ? 0.18 : 0.15;
-    const radialScale = radius / baseRadius;
-    mesh.scale.set(radialScale, 1, radialScale);
-    mesh.visible = true;
-    this.scene.add(mesh);
-    return mesh;
-  }
-
-  _releaseProjectile(mesh, kind) {
-    const poolKind = kind === 'rocket' ? 'rocket' : 'grenade';
-    this.scene.remove(mesh);
-    mesh.visible = false;
-    this._projectilePools[poolKind].push(mesh);
-  }
-
-  _spawnTracer(origin, dir, color, stopDist = 40, visualOrigin = null) {
-    const len = Math.max(0.2, Math.min(stopDist, 80));
-    const end = origin.clone().add(dir.clone().normalize().multiplyScalar(len));
-    const start = (visualOrigin || origin).clone();
-    const travel = end.clone().sub(start);
-    const distance = travel.length();
-    if (distance < 0.05) return;
-
-    // A near-wall shot must not create a streak longer than its entire path.
-    const streakLength = Math.min(distance, THREE.MathUtils.clamp(distance * 0.1, 0.15, 2.4));
-    const travelDir = travel.clone().normalize();
-    const bullet = this._acquireFx('bullet', color);
-    bullet.scale.set(1, streakLength, 1);
-    bullet.quaternion.setFromUnitVectors(
-      this._up,
-      travelDir
-    );
-    const renderStart = start.clone().addScaledVector(travelDir, streakLength * 0.5);
-    const renderEnd = end.clone().addScaledVector(travelDir, -streakLength * 0.5);
-    bullet.position.copy(renderStart);
-
-    const duration = THREE.MathUtils.clamp(distance / 160, 0.14, 0.4);
-    this.tracers.push({
-      line: bullet,
-      kind: 'bullet',
-      start: renderStart,
-      end: renderEnd,
-      life: duration,
-      maxLife: duration,
-      startOpacity: 1,
-      poolKind: 'bullet',
-    });
-  }
-
-  _spawnRocketTrail(from, to, color = 0xf97316) {
-    const delta = to.clone().sub(from);
-    const length = delta.length();
-    if (length < 0.01) return;
-
-    const trail = this._acquireFx('trail', color);
-    trail.scale.set(1, length, 1);
-    trail.material.opacity = 0.9;
-    trail.position.copy(from).add(to).multiplyScalar(0.5);
-    trail.quaternion.setFromUnitVectors(
-      this._up,
-      delta.normalize()
-    );
-    this.tracers.push({
-      line: trail,
-      life: 0.18,
-      maxLife: 0.18,
-      startOpacity: 0.9,
-      poolKind: 'trail',
-    });
-  }
-
-  _spawnImpact(point, color = 0xfef3c7) {
-    if (!point) return;
-    const impact = this._acquireFx('impact', color);
-    impact.position.copy(point);
-    impact.scale.setScalar(0.12);
-    this.tracers.push({
-      line: impact,
-      life: 0.2,
-      maxLife: 0.2,
-      startOpacity: 0.85,
-      poolKind: 'impact',
-    });
-  }
-
-  _updateTracers(dt) {
-    for (let i = this.tracers.length - 1; i >= 0; i--) {
-      const t = this.tracers[i];
-      t.life -= dt;
-      const progress = 1 - Math.max(0, t.life) / t.maxLife;
-      if (t.growth) t.line.scale.setScalar(t.initialScale + t.growth * (1 - Math.pow(1 - progress, 3)));
-      if (t.velocity) {
-        t.line.position.addScaledVector(t.velocity, dt);
-        t.velocity.y -= (t.gravity ?? 8) * dt;
-      }
-      if (t.kind === 'bullet') {
-        t.line.position.lerpVectors(t.start, t.end, progress);
-      }
-      if (t.line.material.transparent && t.maxLife) {
-        t.line.material.opacity =
-          (t.startOpacity ?? 1) * Math.max(0, t.life / t.maxLife);
-      }
-      if (t.life <= 0) {
-        this._releaseFx(t.line, t.poolKind);
-        this.tracers.splice(i, 1);
-      }
-    }
-    const budget = this.effectsQuality === 'low' ? 100 : 240;
-    while (this.tracers.length > budget) {
-      const old = this.tracers.shift(); this._releaseFx(old.line, old.poolKind);
-    }
+    return hasLOS(this.arena.colliders, from, to, epsilon);
   }
 
   clearTracers() {
-    for (const t of this.tracers) {
-      this._releaseFx(t.line, t.poolKind);
-    }
-    this.tracers = [];
+    this.fx.clearTracers();
   }
 
   _clearProjectiles() {
-    for (const projectile of this.grenades) {
-      if (!projectile.mesh) continue;
-      this._releaseProjectile(projectile.mesh, projectile.kind);
-    }
-    this.grenades = [];
-  }
-
-  _projectileImpact(g, from, to) {
-    const delta = to.clone().sub(from);
-    const travel = delta.length();
-    if (travel < 0.0001) return null;
-
-    const dir = delta.multiplyScalar(1 / travel);
-    let best = travel + 1;
-    const wallDist = this._wallDistance(from, dir, travel + (g.radius || 0));
-    if (wallDist < travel + (g.radius || 0) - 0.0001) {
-      best = Math.max(0, wallDist - (g.radius || 0));
-    }
-
-    let target;
-    if (this.mode === 'online') {
-      target = g.ownerIsMe ? this.remote : this.player;
-    } else {
-      target = g.ownerIsMe ? this.bot : this.player;
-    }
-
-    const targets = this.mode === 'range' ? this.practice.targets : [target];
-    for (const target of targets) if (target?.alive) {
-      const ray = new THREE.Ray(from, dir);
-      const tmp = new THREE.Vector3();
-      const boxes = target.getHitboxes();
-      for (const box of [boxes.head, boxes.body]) {
-        const hit = ray.intersectBox(box, tmp);
-        if (!hit) continue;
-        const d = hit.distanceTo(from);
-        if (d <= travel && d < best) best = d;
-      }
-    }
-
-    return best <= travel ? from.clone().add(dir.multiplyScalar(best)) : null;
+    this.fx.clearProjectiles();
   }
 
   _updateGrenades(dt) {
-    for (let i = this.grenades.length - 1; i >= 0; i--) {
-      const g = this.grenades[i];
+    const grenades = this.fx.grenades;
+    for (let i = grenades.length - 1; i >= 0; i--) {
+      const g = grenades[i];
       g.age += dt;
       g.vel.y -= (g.gravity ?? 18) * dt;
       const previous = g.pos.clone();
@@ -1545,7 +1678,21 @@ export class Game {
       let impacted = false;
 
       if (g.impact) {
-        const impactPoint = this._projectileImpact(g, previous, next);
+        const targets =
+          this.mode === 'range'
+            ? this.practice.targets
+            : this.mode === 'online'
+              ? g.ownerIsMe
+                ? this.hostileRemotes()
+                : [this.player]
+              : [g.ownerIsMe ? this.bot : this.player];
+        const impactPoint = projectileImpact(
+          this.arena.colliders,
+          g,
+          previous,
+          next,
+          targets
+        );
         if (impactPoint) {
           g.pos.copy(impactPoint);
           impacted = true;
@@ -1562,20 +1709,18 @@ export class Game {
         }
       }
 
-      // Draw the path before resolving the explosion so even an immediate hit
-      // leaves a visible segment. Missed rockets build a continuous trail.
       if (g.kind === 'rocket') {
         g.trailT = (g.trailT || 0) + dt;
         const trailInterval =
           this.effectsQuality === 'low' || this.settings.reducedMotion ? 0.05 : 0;
         if (g.trailT >= trailInterval) {
-          this._spawnRocketTrail(previous, g.pos, g.color);
+          this.fx.spawnRocketTrail(previous, g.pos, g.color);
           g.trailT = 0;
         }
       }
 
       if (!g.mesh) {
-        g.mesh = this._acquireProjectile(
+        g.mesh = this.fx.acquireProjectile(
           g.kind,
           g.color ?? 0x4ade80,
           g.radius || (g.kind === 'rocket' ? 0.18 : 0.15)
@@ -1584,74 +1729,21 @@ export class Game {
       g.mesh.position.copy(g.pos);
       if (g.kind === 'rocket' && g.vel.lengthSq() > 0.001) {
         g.mesh.quaternion.setFromUnitVectors(
-          this._up,
+          this.fx._up,
           g.vel.clone().normalize()
         );
       }
 
       if (impacted || g.age >= g.fuse) {
         this._explode(g);
-        this._releaseProjectile(g.mesh, g.kind);
-        this.grenades.splice(i, 1);
+        this.fx.releaseProjectile(g.mesh, g.kind);
+        grenades.splice(i, 1);
       }
     }
   }
 
   _explode(g) {
-    const reduced = this.settings.reducedMotion;
-    const blast = this._acquireFx(
-      'blast',
-      g.kind === 'rocket' ? 0xf97316 : 0xfbbf24
-    );
-    blast.position.copy(g.pos);
-    blast.scale.setScalar(0.3);
-    blast.material.opacity = 0.75;
-    this.tracers.push({
-      line: blast,
-      life: 0.48,
-      maxLife: 0.48,
-      startOpacity: 0.75,
-      initialScale: 0.3,
-      growth: g.splash * (reduced ? 0.15 : 0.45),
-      poolKind: 'blast',
-    });
-    const count = reduced ? 4 : this.effectsQuality === 'low' ? 8 : 18;
-    for (let i = 0; i < count; i++) {
-      const spark = this._acquireFx('impact', i % 2 ? 0xffd580 : 0xff733b);
-      spark.position.copy(g.pos);
-      spark.scale.setScalar(i % 3 ? 0.065 : 0.12);
-      const angle = i * 2.39996;
-      const speed = reduced ? 1.5 : 3 + Math.random() * 5;
-      this.tracers.push({ line: spark, poolKind: 'impact', life: 0.45 + Math.random() * 0.3, maxLife: 0.75, startOpacity: 1,
-        velocity: new THREE.Vector3(Math.cos(angle) * speed, 1 + Math.random() * speed, Math.sin(angle) * speed) });
-    }
-    const shock = this._acquireFx('shock', 0xffc16b);
-    shock.position.copy(g.pos);
-    shock.position.y = Math.max(0.04, g.pos.y);
-    shock.rotation.x = -Math.PI / 2;
-    shock.scale.setScalar(0.25);
-    this.tracers.push({ line: shock, poolKind: 'shock', life: 0.5, maxLife: 0.5, startOpacity: 0.65, initialScale: 0.25, growth: reduced ? 1 : g.splash * 0.8 });
-    if (!reduced && this.effectsQuality !== 'low') {
-      for (let i = 0; i < 3; i++) {
-        const smoke = this._acquireFx('smoke', 0x655b55);
-        smoke.position.copy(g.pos).add(new THREE.Vector3(Math.sin(i * 2.1) * 0.5, 0.3, Math.cos(i * 2.1) * 0.5));
-        smoke.scale.setScalar(0.35);
-        this.tracers.push({ line: smoke, poolKind: 'smoke', life: 0.85, maxLife: 0.85, startOpacity: 0.22, initialScale: 0.35, growth: 1.1,
-          velocity: new THREE.Vector3(0, 0.8, 0), gravity: 0 });
-      }
-    }
-    // Camera-inside explosions must still register. Keep this subtle, brief,
-    // LOS-gated and independent of camera direction; never shake the aim.
-    const distance = this.camera.position.distanceTo(g.pos);
-    if (distance < g.splash * 1.4 && this.hasLOS(g.pos, this.camera.position, 0.3)) {
-      const flash = this._acquireFx('flash', 0xffba73);
-      this.camera.add(flash);
-      flash.position.set(0, 0, -Math.max(this.camera.near * 2, 0.2));
-      flash.renderOrder = 1000;
-      const opacity = (reduced ? 0.08 : 0.2) * (1 - distance / (g.splash * 1.4));
-      flash.material.opacity = opacity;
-      this.tracers.push({ line: flash, poolKind: 'flash', life: reduced ? 0.12 : 0.22, maxLife: reduced ? 0.12 : 0.22, startOpacity: opacity });
-    }
+    this.fx.spawnExplosion(g, (from, to, eps) => this.hasLOS(from, to, eps));
     this.audio.explosion(!g.ownerIsMe);
     if (this.mode === 'range') {
       for (const target of this.practice.targets) {
@@ -1666,15 +1758,9 @@ export class Game {
       return;
     }
 
-    // Damage only applied by owner (avoid double damage online)
-    if (this.mode === 'online' && g.fromNet) {
-      // Peer owns damage calc for their nade — wait, peer sent nade for FX only.
-      // Owner applies damage to remote + self and nets damage.
-    }
-
     const applyTo = (ent, isMe) => {
       if (this.state !== 'playing' && this.state !== 'pause') return;
-      if (!ent.alive) return;
+      if (!ent?.alive) return;
       const chest = ent.position.clone().add(new THREE.Vector3(0, 1, 0));
       const d = chest.distanceTo(g.pos);
       if (d >= g.splash) return;
@@ -1684,12 +1770,11 @@ export class Game {
       if (dmg < 5) return;
 
       if (this.mode === 'online') {
-        // The projectile owner reports the candidate damage; the server owns HP,
-        // death, score and round completion.
         if (!g.ownerIsMe) return;
         if (isMe) {
           this.player.takeDamage(dmg);
           this.hurtVignette();
+          this.showDamageDirection(g.pos);
           this.audio.hurt();
           this.net.send({
             type: 'damage',
@@ -1712,18 +1797,22 @@ export class Game {
             weaponId: g.weaponId,
             eventId: g.eventId,
             target: 'other',
+            targetId: ent.id,
           });
         }
         return;
       }
 
-      // AI mode
       const dead = ent.takeDamage(dmg);
       if (isMe) {
         this.hurtVignette();
+        this.showDamageDirection(g.pos);
         this.audio.hurt();
         if (dead) this._onKill(false, g.weapon);
       } else {
+        this.matchStats.hits++;
+        this.matchStats.damage += dmg;
+        if (dead) this.matchStats.kills++;
         this.flashHitmarker(dead);
         this.showDamageNumber(false, dmg);
         if (dead) this._onKill(true, g.weapon);
@@ -1732,7 +1821,7 @@ export class Game {
 
     if (this.mode === 'online') {
       applyTo(this.player, true);
-      applyTo(this.remote, false);
+      for (const r of this.hostileRemotes()) applyTo(r, false);
     } else {
       applyTo(this.player, true);
       applyTo(this.bot, false);
@@ -1741,7 +1830,6 @@ export class Game {
 
   _onKill(playerWonRound, weapon) {
     if (this.state !== 'playing' && this.state !== 'pause') return;
-    // Online HP, score and round results are owned by the server.
     if (this.mode === 'online') return;
 
     if (playerWonRound) this.score.you++;
@@ -1750,7 +1838,7 @@ export class Game {
     this._applyRoundEnd(playerWonRound, weapon, this.score);
   }
 
-  _applyRoundEnd(playerWonRound, weapon, score) {
+  _applyRoundEnd(playerWonRound, weapon, score, winnerName = null) {
     if (this.state !== 'playing' && this.state !== 'pause') return;
     this._clearFreeze();
     if (playerWonRound) this.rewardRoundWin();
@@ -1762,16 +1850,24 @@ export class Game {
       this.score = { you: score.you, enemy: score.enemy };
     }
 
+    if (this.mode !== 'online') {
+      if (playerWonRound) this.addKillFeed('YOU', 'RIVAL', weapon, false);
+      else this.addKillFeed('RIVAL', 'YOU', weapon, true);
+    }
+
     if (playerWonRound) {
-      this.addKillFeed('YOU', this.mode === 'online' ? 'PLAYER' : 'RIVAL', weapon, false);
-      this.ui.roundEndTitle.textContent = 'ELIMINATED';
+      this.ui.roundEndTitle.textContent =
+        this.mode === 'online' ? 'ROUND WON' : 'ELIMINATED';
       this.ui.roundEndTitle.classList.remove('defeat');
       this.ui.roundEndSub.textContent = 'You won the round · +50 CR';
     } else {
-      this.addKillFeed(this.mode === 'online' ? 'PLAYER' : 'RIVAL', 'YOU', weapon, true);
-      this.ui.roundEndTitle.textContent = 'YOU DIED';
+      this.ui.roundEndTitle.textContent =
+        this.mode === 'online' && winnerName ? `${winnerName} WINS` : 'YOU DIED';
       this.ui.roundEndTitle.classList.add('defeat');
-      this.ui.roundEndSub.textContent = 'Rival won the round';
+      this.ui.roundEndSub.textContent =
+        this.onlineMode === 'teams' && this.mode === 'online'
+          ? 'Enemy team won the round'
+          : 'Rival won the round';
     }
     this._updateScore();
     this.ui.roundEnd.classList.remove('hidden');
@@ -1783,9 +1879,7 @@ export class Game {
     } else {
       this._pendingT = setTimeout(() => {
         if (this.mode === 'online') {
-          // Host drives next round
           if (this.net.role === 'host') this.startRound();
-          // Guest waits for round_start
         } else {
           this.startRound();
         }
@@ -1804,5 +1898,8 @@ export class Game {
     this.ui.matchEndTitle.textContent = won ? 'VICTORY' : 'DEFEAT';
     this.ui.matchEndTitle.classList.toggle('defeat', !won);
     this.ui.matchEndScore.textContent = `${this.score.you} — ${this.score.enemy}`;
+    if (this.ui.matchEndStats) {
+      this.ui.matchEndStats.textContent = formatMatchStats(this.matchStats);
+    }
   }
 }

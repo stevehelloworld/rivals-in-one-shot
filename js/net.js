@@ -6,6 +6,7 @@ export class NetClient {
   constructor() {
     this.ws = null;
     this.role = null;
+    this.playerId = null;
     this.code = null;
     this.token = null;
     this.connected = false;
@@ -109,6 +110,7 @@ export class NetClient {
               type: 'resume',
               code: this.code,
               role: this.role,
+              playerId: this.playerId,
               token: this.token,
             })
           );
@@ -154,6 +156,7 @@ export class NetClient {
         if (!msg || typeof msg.type !== 'string') return;
         if (msg.type === 'room' || msg.type === 'resumed') {
           this.role = msg.role;
+          this.playerId = msg.playerId || this.playerId;
           this.code = msg.code;
           this.token = msg.token;
         }
@@ -234,8 +237,11 @@ export class NetClient {
     return false;
   }
 
-  createRoom() {
-    this.send({ type: 'create' });
+  createRoom(options = {}) {
+    const payload = { type: 'create' };
+    if (options.mode) payload.mode = options.mode;
+    if (options.map) payload.map = options.map;
+    this.send(payload);
   }
 
   joinRoom(code) {
@@ -256,6 +262,7 @@ export class NetClient {
     }
     this.connected = false;
     this.role = null;
+    this.playerId = null;
     this.code = null;
     this.token = null;
     this.peerReady = false;

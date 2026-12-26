@@ -12,6 +12,11 @@ async (page) => {
     await guest.locator('#tab-online').click();
     await guest.locator('#join-code').fill(code);
     await guest.locator('#btn-join').click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('#btn-start-online');
+      return btn && !btn.hidden && !btn.disabled;
+    });
+    await page.locator('#btn-start-online').click();
     await guest.locator('#touch-controls.active').waitFor();
     await page.evaluate(async () => (await import('/js/main.js')).game.net.ws.close());
     await page.waitForFunction(async () => !(await import('/js/main.js')).game.net.connected);

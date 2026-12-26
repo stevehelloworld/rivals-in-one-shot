@@ -1,10 +1,17 @@
 import * as THREE from 'three';
-import { setRivalFrozenVisual } from './map.js';
+import {
+  setRivalFrozenVisual,
+  setRivalWeaponVisual,
+  setRivalSlideVisual,
+} from './map.js';
 
 /** Networked rival avatar (position driven by peer state packets). */
 export class RemotePlayer {
-  constructor(mesh) {
+  constructor(mesh, meta = {}) {
     this.mesh = mesh;
+    this.id = meta.id || null;
+    this.team = meta.team || 'red';
+    this.name = meta.name || 'RIVAL';
     this.position = new THREE.Vector3();
     this.targetPos = new THREE.Vector3();
     this.yaw = 0;
@@ -13,7 +20,8 @@ export class RemotePlayer {
     this.maxHp = 100;
     this.alive = true;
     this.slot = 0;
-    this.name = 'RIVAL';
+    this.weaponId = meta.weaponId || 'ar';
+    this.sliding = false;
     this._gotState = false;
     this.frozen = false;
     this._hitFlashT = null;
@@ -30,6 +38,10 @@ export class RemotePlayer {
       this._hitFlashT = null;
     }
     this.setFrozen(false);
+    this.sliding = false;
+    this.weaponId = 'ar';
+    setRivalSlideVisual(this.mesh, false);
+    setRivalWeaponVisual(this.mesh, 'ar');
     this.position.copy(pos);
     this.targetPos.copy(pos);
     this.hp = this.maxHp;
@@ -47,6 +59,14 @@ export class RemotePlayer {
     if (typeof s.alive === 'boolean') {
       this.alive = s.alive;
       this.mesh.visible = s.alive;
+    }
+    if (typeof s.sliding === 'boolean' && s.sliding !== this.sliding) {
+      this.sliding = s.sliding;
+      setRivalSlideVisual(this.mesh, this.sliding);
+    }
+    if (typeof s.weaponId === 'string' && s.weaponId !== this.weaponId) {
+      this.weaponId = s.weaponId;
+      setRivalWeaponVisual(this.mesh, this.weaponId);
     }
     if (!this._gotState) {
       this.position.copy(this.targetPos);
@@ -79,7 +99,6 @@ export class RemotePlayer {
   update(dt) {
     if (!this._gotState) return;
     this.position.lerp(this.targetPos, Math.min(1, 14 * dt));
-    // yaw lerp shortest path
     let dy = this.targetYaw - this.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
     while (dy < -Math.PI) dy += Math.PI * 2;
@@ -90,15 +109,25 @@ export class RemotePlayer {
 
   getHitboxes() {
     const p = this.position;
+    const bodyTop = this.sliding ? 1.05 : 1.55;
+    const headTop = this.sliding ? 1.55 : 2.1;
     return {
       body: new THREE.Box3(
         new THREE.Vector3(p.x - 0.4, p.y, p.z - 0.4),
-        new THREE.Vector3(p.x + 0.4, p.y + 1.55, p.z + 0.4)
+        new THREE.Vector3(p.x + 0.4, p.y + bodyTop, p.z + 0.4)
       ),
       head: new THREE.Box3(
-        new THREE.Vector3(p.x - 0.28, p.y + 1.55, p.z - 0.28),
-        new THREE.Vector3(p.x + 0.28, p.y + 2.1, p.z + 0.28)
+        new THREE.Vector3(p.x - 0.28, p.y + bodyTop, p.z - 0.28),
+        new THREE.Vector3(p.x + 0.28, p.y + headTop, p.z + 0.28)
       ),
     };
+  }
+
+  destroy() {
+    if (this._hitFlashT) {
+      clearTimeout(this._hitFlashT);
+      this._hitFlashT = null;
+    }
+    this.mesh?.removeFromParent();
   }
 }

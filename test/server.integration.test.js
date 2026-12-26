@@ -243,8 +243,8 @@ test('freeze state syncs between peers, blocks frozen actions, reports on resume
   const hostFreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
   const guestFreezeMsg = waitForMessage(guest, (m) => m.type === 'freeze_state');
   host.send(JSON.stringify({ type: 'freeze', frozen: true }));
-  assert.deepEqual(await hostFreezeAck, { type: 'freeze_state', target: 'other', frozen: true });
-  assert.deepEqual(await guestFreezeMsg, { type: 'freeze_state', target: 'self', frozen: true });
+  assert.deepEqual(await hostFreezeAck, { type: 'freeze_state', target: 'other', frozen: true, frozenIds: ['p2'] });
+  assert.deepEqual(await guestFreezeMsg, { type: 'freeze_state', target: 'self', frozen: true, frozenIds: ['p2'] });
 
   // Frozen guest cannot counter-freeze or shoot; verify host receives neither before a following valid state packet
   guest.send(JSON.stringify({ type: 'freeze', frozen: true }));
@@ -275,13 +275,19 @@ test('freeze state syncs between peers, blocks frozen actions, reports on resume
   const hostReceived = [];
   const collect = (raw) => hostReceived.push(JSON.parse(String(raw)));
   host.on('message', collect);
-  const hostGotState = waitForMessage(host, (m) => m.type === 'state');
+  const guestPong = waitForMessage(guest, (m) => m.type === 'pong' && m.ts === 777);
   guest.send(JSON.stringify({ type: 'state', x: 1, y: 0, z: 2, yaw: 0, slot: 0 }));
-  await hostGotState;
+  guest.send(JSON.stringify({ type: 'ping', ts: 777 }));
+  await guestPong;
+  // Also wait one server tick via host ping so any relayed packets flush
+  const hostPong = waitForMessage(host, (m) => m.type === 'pong' && m.ts === 778);
+  host.send(JSON.stringify({ type: 'ping', ts: 778 }));
+  await hostPong;
   host.off('message', collect);
   assert.equal(hostReceived.some((m) => m.type === 'freeze_state'), false);
   assert.equal(hostReceived.some((m) => m.type === 'shot_fx'), false);
   assert.equal(hostReceived.some((m) => m.type === 'damage'), false);
+  assert.equal(hostReceived.some((m) => m.type === 'state'), false);
 
   // Resume reports current frozen state for the reconnecting guest
   const reconnecting = waitForMessage(host, (m) => m.type === 'peer_reconnecting');
@@ -333,8 +339,8 @@ test('freeze state syncs between peers, blocks frozen actions, reports on resume
   const hostUnfreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
   const guestUnfreezeMsg = waitForMessage(resumedGuest, (m) => m.type === 'freeze_state');
   host.send(JSON.stringify({ type: 'freeze', frozen: false }));
-  assert.deepEqual(await hostUnfreezeAck, { type: 'freeze_state', target: 'other', frozen: false });
-  assert.deepEqual(await guestUnfreezeMsg, { type: 'freeze_state', target: 'self', frozen: false });
+  assert.deepEqual(await hostUnfreezeAck, { type: 'freeze_state', target: 'other', frozen: false, frozenIds: ['p2'] });
+  assert.deepEqual(await guestUnfreezeMsg, { type: 'freeze_state', target: 'self', frozen: false, frozenIds: ['p2'] });
 
   const hostDamagedByGuest = waitForMessage(host, (m) => m.type === 'damage');
   resumedGuest.send(
@@ -383,8 +389,8 @@ test('freeze state syncs between peers, blocks frozen actions, reports on resume
   const hostRefreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
   const guestRefreezeMsg = waitForMessage(resumedGuest, (m) => m.type === 'freeze_state');
   host.send(JSON.stringify({ type: 'freeze', frozen: true }));
-  assert.deepEqual(await hostRefreezeAck, { type: 'freeze_state', target: 'other', frozen: true });
-  assert.deepEqual(await guestRefreezeMsg, { type: 'freeze_state', target: 'self', frozen: true });
+  assert.deepEqual(await hostRefreezeAck, { type: 'freeze_state', target: 'other', frozen: true, frozenIds: ['p2'] });
+  assert.deepEqual(await guestRefreezeMsg, { type: 'freeze_state', target: 'self', frozen: true, frozenIds: ['p2'] });
 
   const round2Promise = waitForMessage(resumedGuest, (m) => m.type === 'round_start');
   host.send(JSON.stringify({ type: 'round_start', round: 2 }));
@@ -410,4 +416,177 @@ test('freeze state syncs between peers, blocks frozen actions, reports on resume
   resumedGuest.send(JSON.stringify({ type: 'leave' }));
   host.close();
   resumedGuest.close();
+});
+
+test('6-player room enforces cap, balances teams, blocks friendly fire, freezes enemy team and state packets, and supports FFA & host migration', async () => {
+  const clients = [];
+  for (let i = 0; i < 7; i++) clients.push(await connect());
+  const [p1, p2, p3, p4, p5, p6, p7] = clients;
+
+  const roomP = waitForMessage(p1, (m) => m.type === 'room');
+  p1.send(JSON.stringify({ type: 'create', mode: 'teams', map: 'dock' }));
+  const room = await roomP;
+  assert.equal(room.maxPlayers, 6);
+  assert.equal(room.map, 'dock');
+
+  // Join 5 more players (total 6)
+  const joined = [room];
+  for (const c of [p2, p3, p4, p5, p6]) {
+    const rp = waitForMessage(c, (m) => m.type === 'room');
+    c.send(JSON.stringify({ type: 'join', code: room.code }));
+    joined.push(await rp);
+  }
+  const blueCount = joined[joined.length - 1].players.filter((p) => p.team === 'blue').length;
+  const redCount = joined[joined.length - 1].players.filter((p) => p.team === 'red').length;
+  assert.equal(blueCount, 3);
+  assert.equal(redCount, 3);
+
+  // 7th player rejected as Room full
+  const fullErr = waitForMessage(p7, (m) => m.type === 'error');
+  p7.send(JSON.stringify({ type: 'join', code: room.code }));
+  assert.equal((await fullErr).message, 'Room full');
+
+  // Room config updates mode/map for everyone
+  const p2Config = waitForMessage(p2, (m) => m.type === 'room_update' && m.map === 'foundry');
+  p1.send(JSON.stringify({ type: 'room_config', mode: 'teams', map: 'foundry' }));
+  await p2Config;
+
+  // Start team match & round 1
+  const p2Match = waitForMessage(p2, (m) => m.type === 'match_start');
+  p1.send(JSON.stringify({ type: 'match_start', mode: 'teams', map: 'foundry' }));
+  await p2Match;
+
+  const p2Round = waitForMessage(p2, (m) => m.type === 'round_start');
+  const p1Sync = waitForMessage(p1, (m) => m.type === 'round_sync');
+  p1.send(JSON.stringify({ type: 'round_start', round: 1, map: 'foundry' }));
+  const r2 = await p2Round;
+  const r1 = await p1Sync;
+  assert.equal(Object.keys(r1.spawns).length, 6);
+  assert.equal(r2.map, 'foundry');
+
+  // Friendly fire between blue p1 and blue p3 is rejected
+  const blueMate = r1.players.find((p) => p.id !== 'p1' && p.team === 'blue');
+  const redEnemies = r1.players.filter((p) => p.team === 'red');
+  const ffErr = waitForMessage(p1, (m) => m.type === 'error');
+  p1.send(JSON.stringify({ type: 'damage', damage: 10, target: 'other', targetId: blueMate.id, head: false, weapon: 'ASSAULT RIFLE', weaponId: 'ar', eventId: 'ff-1' }));
+  assert.equal((await ffErr).message, 'Friendly fire disabled');
+
+  // Host freezes ONLY enemy (red) team; blue teammate receives target: 'other'
+  const blueClient = clients[Number(blueMate.id.slice(1)) - 1];
+  const redClient = clients[Number(redEnemies[0].id.slice(1)) - 1];
+  const blueFreeze = waitForMessage(blueClient, (m) => m.type === 'freeze_state');
+  const redFreeze = waitForMessage(redClient, (m) => m.type === 'freeze_state');
+  p1.send(JSON.stringify({ type: 'freeze', frozen: true }));
+  assert.equal((await blueFreeze).target, 'other');
+  assert.equal((await redFreeze).target, 'self');
+  assert.equal((await redFreeze).frozenIds.length, 3);
+
+  // Frozen red player's state packet is blocked on server
+  const p1Seen = [];
+  const rec = (raw) => p1Seen.push(JSON.parse(String(raw)));
+  p1.on('message', rec);
+  redClient.send(JSON.stringify({ type: 'state', x: 9, y: 0, z: 9, yaw: 0, slot: 0 }));
+  const blueStateSeen = waitForMessage(p1, (m) => m.type === 'state' && m.fromId === blueMate.id);
+  blueClient.send(JSON.stringify({ type: 'state', x: 2, y: 0, z: 2, yaw: 0, slot: 0 }));
+  await blueStateSeen;
+  p1.off('message', rec);
+  assert.equal(p1Seen.some((m) => m.type === 'state' && m.fromId === redEnemies[0].id), false);
+
+  // Unfreeze red team so we can test fire-rate & elimination
+  const redUnfreeze = waitForMessage(redClient, (m) => m.type === 'freeze_state');
+  p1.send(JSON.stringify({ type: 'freeze', frozen: false }));
+  await redUnfreeze;
+
+  // Eliminating 2 red players with one RPG splash does NOT end the round while 1 red remains
+  const eid = 'kill-red-splash';
+  p1.send(JSON.stringify({ type: 'nade', pos: { x: 0, y: 1, z: 0 }, vel: { x: 0, y: 0, z: -20 }, damage: 100, splash: 7, fuse: 3, gravity: 0, radius: 0.18, color: 0xf97316, eventId: eid, impact: true, kind: 'rocket', weapon: 'RPG', weaponId: 'rpg' }));
+  for (let i = 0; i < 2; i++) {
+    const killedP = waitForMessage(p1, (m) => m.type === 'player_killed' && m.victimId === redEnemies[i].id);
+    p1.send(JSON.stringify({ type: 'damage', damage: 100, target: 'other', targetId: redEnemies[i].id, head: false, weapon: 'RPG', weaponId: 'rpg', eventId: eid }));
+    await killedP;
+  }
+  // Wait briefly via a state ping to confirm round still alive, then kill last red -> round_result
+  const roundEndP = waitForMessage(p1, (m) => m.type === 'round_result');
+  p1.send(JSON.stringify({ type: 'shot_fx', origin: { x: 0, y: 1, z: 0 }, muzzle: { x: 0, y: 1, z: 0 }, dir: { x: 0, y: 0, z: -1 }, stopDist: 10, color: 0xffffff, weaponId: 'sniper', eventId: 'kill-red-last', impact: true }));
+  p1.send(JSON.stringify({ type: 'damage', damage: 100, target: 'other', targetId: redEnemies[2].id, head: true, weapon: 'LONGSHOT SNIPER', weaponId: 'sniper', eventId: 'kill-red-last' }));
+  const teamRoundRes = await roundEndP;
+  assert.equal(teamRoundRes.winnerTeam, 'blue');
+  assert.deepEqual(teamRoundRes.score, { you: 1, enemy: 0 });
+
+  // Host migration: p1 leaves -> p2 becomes host
+  const migrated = waitForMessage(p2, (m) => m.type === 'peer_left');
+  p1.send(JSON.stringify({ type: 'leave' }));
+  assert.equal((await migrated).hostId, 'p2');
+
+  for (const c of clients) {
+    try { c.send(JSON.stringify({ type: 'leave' })); } catch {}
+    c.close();
+  }
+});
+
+test('server enforces fire rate while allowing shotgun 6-pellet burst and supports FFA rounds', async () => {
+  const p1 = await connect();
+  const p2 = await connect();
+  const p3 = await connect();
+
+  const roomP = waitForMessage(p1, (m) => m.type === 'room');
+  p1.send(JSON.stringify({ type: 'create', mode: 'ffa', map: 'courtyard' }));
+  const room = await roomP;
+  for (const c of [p2, p3]) {
+    const rp = waitForMessage(c, (m) => m.type === 'room');
+    c.send(JSON.stringify({ type: 'join', code: room.code }));
+    await rp;
+  }
+
+  const p2Start = waitForMessage(p2, (m) => m.type === 'match_start');
+  p1.send(JSON.stringify({ type: 'match_start', mode: 'ffa', map: 'courtyard' }));
+  await p2Start;
+  const p2R1 = waitForMessage(p2, (m) => m.type === 'round_start');
+  p1.send(JSON.stringify({ type: 'round_start', round: 1, map: 'courtyard' }));
+  await p2R1;
+
+  // Shotgun allows 6 pellets in one burst, blocks 7th
+  const seenShotgun = [];
+  const collectSg = (raw) => {
+    const m = JSON.parse(String(raw));
+    if (m.type === 'shot_fx' && m.weaponId === 'shotgun') seenShotgun.push(m.eventId);
+  };
+  p2.on('message', collectSg);
+  for (let i = 1; i <= 7; i++) {
+    p1.send(JSON.stringify({ type: 'shot_fx', origin: { x: 0, y: 1, z: 0 }, muzzle: { x: 0, y: 1, z: 0 }, dir: { x: 0, y: 0, z: -1 }, stopDist: 10, color: 0xffffff, weaponId: 'shotgun', eventId: `sg-${i}`, impact: true }));
+  }
+  // Rapid AR shots: 1st passes, 2nd immediate rejected
+  const arSeen = [];
+  const collectAr = (raw) => {
+    const m = JSON.parse(String(raw));
+    if (m.type === 'shot_fx' && m.weaponId === 'ar') arSeen.push(m.eventId);
+  };
+  p2.on('message', collectAr);
+  p1.send(JSON.stringify({ type: 'shot_fx', origin: { x: 0, y: 1, z: 0 }, muzzle: { x: 0, y: 1, z: 0 }, dir: { x: 0, y: 0, z: -1 }, stopDist: 10, color: 0xffffff, weaponId: 'ar', eventId: 'ar-1', impact: true }));
+  p1.send(JSON.stringify({ type: 'shot_fx', origin: { x: 0, y: 1, z: 0 }, muzzle: { x: 0, y: 1, z: 0 }, dir: { x: 0, y: 0, z: -1 }, stopDist: 10, color: 0xffffff, weaponId: 'ar', eventId: 'ar-2', impact: true }));
+  const syncState = waitForMessage(p2, (m) => m.type === 'state');
+  p1.send(JSON.stringify({ type: 'state', x: 0, y: 0, z: 0, yaw: 0, slot: 0 }));
+  await syncState;
+  p2.off('message', collectSg);
+  p2.off('message', collectAr);
+  assert.equal(seenShotgun.length, 6);
+  assert.equal(arSeen.length, 1);
+
+  // FFA: p1 eliminates p2 and p3 -> p1 wins round
+  const k1 = waitForMessage(p1, (m) => m.type === 'player_killed' && m.victimId === 'p2');
+  p1.send(JSON.stringify({ type: 'nade', pos: { x: 0, y: 1, z: 0 }, vel: { x: 0, y: 0, z: -20 }, damage: 100, splash: 7, fuse: 3, gravity: 0, radius: 0.18, color: 0xf97316, eventId: 'ffa-k1', impact: true, kind: 'rocket', weapon: 'RPG', weaponId: 'rpg' }));
+  p1.send(JSON.stringify({ type: 'damage', damage: 100, target: 'other', targetId: 'p2', head: false, weapon: 'RPG', weaponId: 'rpg', eventId: 'ffa-k1' }));
+  await k1;
+
+  const ffaRes = waitForMessage(p1, (m) => m.type === 'round_result');
+  p1.send(JSON.stringify({ type: 'damage', damage: 100, target: 'other', targetId: 'p3', head: false, weapon: 'RPG', weaponId: 'rpg', eventId: 'ffa-k1' }));
+  const res = await ffaRes;
+  assert.equal(res.mode, 'ffa');
+  assert.equal(res.winnerId, 'p1');
+  assert.deepEqual(res.score, { you: 1, enemy: 0 });
+
+  for (const c of [p1, p2, p3]) {
+    c.send(JSON.stringify({ type: 'leave' }));
+    c.close();
+  }
 });

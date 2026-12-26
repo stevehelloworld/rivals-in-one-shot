@@ -130,6 +130,10 @@ export class Player {
       this.velocity.set(0, 0, 0);
       this.sliding = false;
       this.aiming = false;
+      this.ads = 0;
+      this.camera.fov = this.baseFov;
+      this.camera.updateProjectionMatrix();
+      if (this.viewmodel) this.viewmodel.visible = true;
       this.cancelFire();
       this.jumpQueued = false;
       this.slideQueued = false;
