@@ -15,6 +15,7 @@ import { bindArmory } from './armory.mjs';
 import { armoryItems } from './armory.mjs';
 import { createLoadout } from './weapons.js';
 import { PracticeRange } from './practice-range.js';
+import { isFreezeCheatCombo } from './freeze-cheat.mjs';
 
 const WIN_SCORE = 5;
 
@@ -35,6 +36,7 @@ export class Game {
     this._inputLockT = null;
     this._stateAcc = 0;
     this._eventSeq = 0;
+    this._enemyFrozen = false;
     this.settings = loadSettings();
     this.adaptiveQuality = new AdaptiveQuality();
     this.audio = new GameAudio(this.settings.volume);
@@ -85,6 +87,50 @@ export class Game {
     this.player.getAimAssist = (look, dx, dy, fireDrag) => this._assistTouchLook(look, dx, dy, fireDrag);
     this._bindSettings();
     this._bindPause();
+    this._bindCheat();
+  }
+
+  _bindCheat() {
+    document.addEventListener('keydown', (event) => {
+      if (!isFreezeCheatCombo(event)) return;
+      if (this.state !== 'playing') return;
+      if (this.mode !== 'ai' && this.mode !== 'online') return;
+      event.preventDefault();
+      this._toggleFreezeOpponent();
+    });
+  }
+
+  _toggleFreezeOpponent() {
+    if (this.mode === 'ai') {
+      this._enemyFrozen = !this._enemyFrozen;
+      this.bot.setFrozen(this._enemyFrozen);
+      this.audio.freeze(this._enemyFrozen);
+    } else if (this.mode === 'online') {
+      if (this.net.role !== 'host' || this.player.frozen) return;
+      this.net.send({ type: 'freeze', frozen: !this._enemyFrozen });
+    }
+  }
+
+  _clearFreeze() {
+    this._enemyFrozen = false;
+    this.bot.setFrozen(false);
+    this.remote.setFrozen(false);
+    this.player.setFrozen(false);
+    document.body.classList.remove('frozen');
+  }
+
+  _onNetFreezeState(msg) {
+    if (this.mode !== 'online') return;
+    if (msg.target === 'other') {
+      this._enemyFrozen = Boolean(msg.frozen);
+      this.remote.setFrozen(this._enemyFrozen);
+      this.audio.freeze(this._enemyFrozen);
+    } else if (msg.target === 'self') {
+      const frozen = Boolean(msg.frozen);
+      this.player.setFrozen(frozen);
+      document.body.classList.toggle('frozen', frozen);
+      this.audio.freeze(frozen);
+    }
   }
 
   /** Active opponent entity for hit tests */
@@ -402,6 +448,7 @@ export class Game {
     });
 
     this.net.on('peer_left', () => {
+      this._clearFreeze();
       this._setLobbyStatus('Rival disconnected');
       if (this.state === 'playing' || this.state === 'pause' || this.state === 'round_end') {
         this.showBanner('RIVAL LEFT');
@@ -435,12 +482,21 @@ export class Game {
         this.player.hp = msg.hp;
         this.player.alive = msg.hp > 0;
       }
+      if (msg.frozen) {
+        const selfFrozen = Boolean(msg.frozen.self);
+        const enemyFrozen = Boolean(msg.frozen.enemy);
+        this._enemyFrozen = enemyFrozen;
+        this.remote.setFrozen(enemyFrozen);
+        this.player.setFrozen(selfFrozen);
+        document.body.classList.toggle('frozen', selfFrozen);
+      }
       if (msg.score) this.score = { ...msg.score };
       this._updateScore();
       this.showBanner('RECONNECTED');
     });
 
     this.net.on('reconnect_failed', () => {
+      this._clearFreeze();
       this._setNetStatus('OFFLINE');
       this._setLobbyStatus('Could not reconnect to the room');
       if (this.state === 'playing' || this.state === 'pause' || this.state === 'round_end') {
@@ -466,6 +522,7 @@ export class Game {
     this.net.on('nade', (msg) => this._onNetNade(msg));
     this.net.on('damage', (msg) => this._onNetDamage(msg));
     this.net.on('damage_ack', (msg) => this._onNetDamageAck(msg));
+    this.net.on('freeze_state', (msg) => this._onNetFreezeState(msg));
     this.net.on('shot_fx', (msg) => this._onNetShotFx(msg));
     this.net.on('round_start', (msg) => this._onNetRoundStart(msg));
     this.net.on('round_result', (msg) => this._onNetRoundResult(msg));
@@ -565,6 +622,7 @@ export class Game {
     document.body.classList.remove('practice-mode');
     this.practice.group.visible = false;
     document.getElementById('range-panel').hidden = true;
+    this._clearFreeze();
     this._clearPending();
     this._disableTouchGameplay();
     this._networkPaused = false;
@@ -593,6 +651,7 @@ export class Game {
     document.getElementById('range-panel').hidden = this.mode !== 'range';
     this.arena.select(this.mode === 'range' ? 'range' : this.mode !== 'ai' ? 'sunset' : map === 'random' ? maps[Math.floor(Math.random() * maps.length)].id : map);
     this._focusPaused = false;
+    this._clearFreeze();
     this._clearPending();
     this._networkPaused = false;
     if (this.ui.resumeButton) this.ui.resumeButton.disabled = false;
@@ -633,6 +692,7 @@ export class Game {
 
   startRound() {
     this._networkPaused = false;
+    this._clearFreeze();
     this.round++;
     this.state = 'playing';
     this._clearProjectiles();
@@ -705,6 +765,7 @@ export class Game {
   _onNetRoundStart(msg) {
     if (this.net.role !== 'guest') return;
     this._networkPaused = false;
+    this._clearFreeze();
     this.mode = 'online';
     this.round = msg.round || this.round + 1;
     if (msg.score) {
@@ -966,7 +1027,9 @@ export class Game {
   // ── Main loop ────────────────────────────────────────
 
   update(dt, now) {
-    this.player.controls.pointerSpeed = this.settings.sensitivity / (1 + ((this.player.weapon.zoom || 1) - 1) * this.player.ads * 0.65);
+    this.player.controls.pointerSpeed = this.player.frozen
+      ? 0
+      : this.settings.sensitivity / (1 + ((this.player.weapon.zoom || 1) - 1) * this.player.ads * 0.65);
     if (this.state !== 'playing') {
       this._updateTracers(dt);
       if (this.mode === 'online') this.remote.update(dt);
@@ -1689,6 +1752,7 @@ export class Game {
 
   _applyRoundEnd(playerWonRound, weapon, score) {
     if (this.state !== 'playing' && this.state !== 'pause') return;
+    this._clearFreeze();
     if (playerWonRound) this.rewardRoundWin();
     this.state = 'round_end';
     this._disableTouchGameplay();

@@ -141,4 +141,13 @@ export class GameAudio {
     this._noise(0.42, level, 620);
     this._tone(72, 0.38, level * 0.55, 'sawtooth', 28);
   }
+
+  freeze(active = true) {
+    if (active) {
+      this._tone(880, 0.12, 0.08, 'sine', 360);
+      this._tone(1320, 0.14, 0.05, 'triangle', 520, 0.03);
+    } else {
+      this._tone(380, 0.1, 0.07, 'sine', 780);
+    }
+  }
 }

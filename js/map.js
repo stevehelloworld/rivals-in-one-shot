@@ -193,7 +193,29 @@ export function createRivalMesh() {
 
   g.userData.body = body;
   g.userData.head = head;
+  g.userData.ring = ring;
   return g;
+}
+
+export function setRivalFrozenVisual(mesh, frozen) {
+  const { body, head, ring } = mesh?.userData || {};
+  if (frozen) {
+    body?.material?.color?.setHex(0x38bdf8);
+    if (body?.material?.emissive) body.material.emissive.setHex(0x0ea5e9);
+    if (body?.material) body.material.emissiveIntensity = 0.45;
+    head?.material?.color?.setHex(0xbae6fd);
+    if (head?.material?.emissive) head.material.emissive.setHex(0x38bdf8);
+    if (head?.material) head.material.emissiveIntensity = 0.35;
+    ring?.material?.color?.setHex(0x38bdf8);
+  } else {
+    body?.material?.color?.setHex(0xef4444);
+    if (body?.material?.emissive) body.material.emissive.setHex(0x000000);
+    if (body?.material) body.material.emissiveIntensity = 0;
+    head?.material?.color?.setHex(0xfca5a5);
+    if (head?.material?.emissive) head.material.emissive.setHex(0x000000);
+    if (head?.material) head.material.emissiveIntensity = 0;
+    ring?.material?.color?.setHex(0xef4444);
+  }
 }
 
 /** First-person viewmodel gun */

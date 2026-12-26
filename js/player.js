@@ -57,6 +57,8 @@ export class Player {
     this.ads = 0;
     this.baseFov = camera.fov;
     this.reducedMotion = false;
+    this.frozen = false;
+    this._frozenQuat = null;
 
     this.keys = {
       f: false, b: false, l: false, r: false,
@@ -121,8 +123,24 @@ export class Player {
     this.touchMove.y = THREE.MathUtils.clamp(Number(y) || 0, -1, 1);
   }
 
+  setFrozen(frozen) {
+    this.frozen = Boolean(frozen);
+    if (this.frozen) {
+      this._frozenQuat = this.camera.quaternion.clone();
+      this.velocity.set(0, 0, 0);
+      this.sliding = false;
+      this.aiming = false;
+      this.cancelFire();
+      this.jumpQueued = false;
+      this.slideQueued = false;
+      this.reloadRequested = false;
+    } else {
+      this._frozenQuat = null;
+    }
+  }
+
   applyTouchLook(deltaX, deltaY, sensitivity = 1, fireDrag = false) {
-    if (!this.touchActive || !this.alive) return;
+    if (!this.touchActive || !this.alive || this.frozen) return;
     const scale = 0.0024 * THREE.MathUtils.clamp(sensitivity, 0.25, 2) / (1 + ((this.weapon.zoom || 1) - 1) * this.ads * 0.65);
     this._lookEuler.setFromQuaternion(this.camera.quaternion);
     const dx = -deltaX * scale, dy = -deltaY * scale;
@@ -140,23 +158,23 @@ export class Player {
   }
 
   requestReload() {
-    if (this.alive) this.reloadRequested = true;
+    if (this.alive && !this.frozen) this.reloadRequested = true;
   }
 
   setAiming(value) {
-    this.aiming = Boolean(value && this.alive && this.isLocked && !this.weapon.reloading && ['gun', 'launcher'].includes(this.weapon.type));
+    this.aiming = Boolean(value && this.alive && !this.frozen && this.isLocked && !this.weapon.reloading && ['gun', 'launcher'].includes(this.weapon.type));
   }
 
   requestJump() {
-    if (this.alive) this.jumpQueued = true;
+    if (this.alive && !this.frozen) this.jumpQueued = true;
   }
 
   requestSlide() {
-    if (this.alive) this.slideQueued = true;
+    if (this.alive && !this.frozen) this.slideQueued = true;
   }
 
   pressFire() {
-    if (!this.alive) return;
+    if (!this.alive || this.frozen) return;
     this.shooting = true;
     this.fireQueued = true;
   }
@@ -171,7 +189,7 @@ export class Player {
   }
 
   cycleWeapon() {
-    if (!this.alive) return;
+    if (!this.alive || this.frozen) return;
     this.switchSlot((this.slot + 1) % this.loadout.length);
   }
 
@@ -186,7 +204,7 @@ export class Player {
         case 'ShiftLeft': case 'ShiftRight': this.keys.sprint = d; break;
         case 'KeyC': case 'ControlLeft': this.keys.crouch = d; break;
         case 'KeyR':
-          if (d && !e.repeat && this.controls.isLocked && this.alive) {
+          if (d && !e.repeat && this.controls.isLocked && this.alive && !this.frozen) {
             this.reloadRequested = true;
             e.preventDefault();
           }
@@ -212,7 +230,7 @@ export class Player {
   }
 
   switchSlot(i) {
-    if (i < 0 || i >= this.loadout.length || !this.alive) return;
+    if (i < 0 || i >= this.loadout.length || !this.alive || this.frozen) return;
     if (this.weapon.reloading) {
       this.weapon.reloading = false;
       this.weapon.reloadT = 0;
@@ -231,6 +249,7 @@ export class Player {
   }
 
   spawn(pos) {
+    this.setFrozen(false);
     this.aiming = false;
     this.ads = 0;
     this.viewmodel.visible = true;
@@ -272,6 +291,15 @@ export class Player {
 
   update(dt, now, callbacks) {
     if (!this.isLocked || !this.alive) {
+      return { shots: [], nades: [], melee: null, events: [] };
+    }
+    if (this.frozen) {
+      if (this._frozenQuat) this.camera.quaternion.copy(this._frozenQuat);
+      this.velocity.set(0, 0, 0);
+      this.cancelFire();
+      this.jumpQueued = false;
+      this.slideQueued = false;
+      this.reloadRequested = false;
       return { shots: [], nades: [], melee: null, events: [] };
     }
 

@@ -218,3 +218,196 @@ test('a disconnected player can resume the same room during the grace period', a
   resumedHost.close();
   guest.close();
 });
+
+test('freeze state syncs between peers, blocks frozen actions, reports on resume, and clears on round_start', async () => {
+  const host = await connect();
+  const guest = await connect();
+
+  const roomPromise = waitForMessage(host, (message) => message.type === 'room');
+  host.send(JSON.stringify({ type: 'create' }));
+  const room = await roomPromise;
+
+  const guestRoomPromise = waitForMessage(guest, (message) => message.type === 'room');
+  guest.send(JSON.stringify({ type: 'join', code: room.code }));
+  const guestRoom = await guestRoomPromise;
+
+  const matchPromise = waitForMessage(guest, (message) => message.type === 'match_start');
+  host.send(JSON.stringify({ type: 'match_start' }));
+  await matchPromise;
+
+  const roundPromise = waitForMessage(guest, (message) => message.type === 'round_start');
+  host.send(JSON.stringify({ type: 'round_start', round: 1 }));
+  await roundPromise;
+
+  // Host freezes guest
+  const hostFreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
+  const guestFreezeMsg = waitForMessage(guest, (m) => m.type === 'freeze_state');
+  host.send(JSON.stringify({ type: 'freeze', frozen: true }));
+  assert.deepEqual(await hostFreezeAck, { type: 'freeze_state', target: 'other', frozen: true });
+  assert.deepEqual(await guestFreezeMsg, { type: 'freeze_state', target: 'self', frozen: true });
+
+  // Frozen guest cannot counter-freeze or shoot; verify host receives neither before a following valid state packet
+  guest.send(JSON.stringify({ type: 'freeze', frozen: true }));
+  guest.send(
+    JSON.stringify({
+      type: 'shot_fx',
+      origin: { x: 0, y: 1, z: 0 },
+      muzzle: { x: 0.2, y: 1, z: -0.5 },
+      dir: { x: 0, y: 0, z: -1 },
+      stopDist: 10,
+      color: 0xef4444,
+      weaponId: 'ar',
+      eventId: 'frozen-shot',
+      impact: true,
+    })
+  );
+  guest.send(
+    JSON.stringify({
+      type: 'damage',
+      damage: 12,
+      target: 'other',
+      head: false,
+      weapon: 'ASSAULT RIFLE',
+      weaponId: 'ar',
+      eventId: 'frozen-shot',
+    })
+  );
+  const hostReceived = [];
+  const collect = (raw) => hostReceived.push(JSON.parse(String(raw)));
+  host.on('message', collect);
+  const hostGotState = waitForMessage(host, (m) => m.type === 'state');
+  guest.send(JSON.stringify({ type: 'state', x: 1, y: 0, z: 2, yaw: 0, slot: 0 }));
+  await hostGotState;
+  host.off('message', collect);
+  assert.equal(hostReceived.some((m) => m.type === 'freeze_state'), false);
+  assert.equal(hostReceived.some((m) => m.type === 'shot_fx'), false);
+  assert.equal(hostReceived.some((m) => m.type === 'damage'), false);
+
+  // Resume reports current frozen state for the reconnecting guest
+  const reconnecting = waitForMessage(host, (m) => m.type === 'peer_reconnecting');
+  guest.terminate();
+  await reconnecting;
+
+  const resumedGuest = await connect();
+  const resumedPromise = waitForMessage(resumedGuest, (m) => m.type === 'resumed');
+  resumedGuest.send(
+    JSON.stringify({
+      type: 'resume',
+      code: guestRoom.code,
+      role: guestRoom.role,
+      token: guestRoom.token,
+    })
+  );
+  const resumed = await resumedPromise;
+  assert.deepEqual(resumed.frozen, { self: true, enemy: false });
+
+  // Host can still damage frozen guest
+  const guestDamage = waitForMessage(resumedGuest, (m) => m.type === 'damage');
+  host.send(
+    JSON.stringify({
+      type: 'shot_fx',
+      origin: { x: 0, y: 1, z: 0 },
+      muzzle: { x: 0.2, y: 1, z: -0.5 },
+      dir: { x: 0, y: 0, z: -1 },
+      stopDist: 10,
+      color: 0xef4444,
+      weaponId: 'ar',
+      eventId: 'host-hit',
+      impact: true,
+    })
+  );
+  host.send(
+    JSON.stringify({
+      type: 'damage',
+      damage: 12,
+      target: 'other',
+      head: false,
+      weapon: 'ASSAULT RIFLE',
+      weaponId: 'ar',
+      eventId: 'host-hit',
+    })
+  );
+  assert.equal((await guestDamage).hp, 88);
+
+  // Host unfreezes guest; guest can shoot again and freeze host
+  const hostUnfreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
+  const guestUnfreezeMsg = waitForMessage(resumedGuest, (m) => m.type === 'freeze_state');
+  host.send(JSON.stringify({ type: 'freeze', frozen: false }));
+  assert.deepEqual(await hostUnfreezeAck, { type: 'freeze_state', target: 'other', frozen: false });
+  assert.deepEqual(await guestUnfreezeMsg, { type: 'freeze_state', target: 'self', frozen: false });
+
+  const hostDamagedByGuest = waitForMessage(host, (m) => m.type === 'damage');
+  resumedGuest.send(
+    JSON.stringify({
+      type: 'shot_fx',
+      origin: { x: 0, y: 1, z: 0 },
+      muzzle: { x: 0.2, y: 1, z: -0.5 },
+      dir: { x: 0, y: 0, z: -1 },
+      stopDist: 10,
+      color: 0xef4444,
+      weaponId: 'ar',
+      eventId: 'guest-shot',
+      impact: true,
+    })
+  );
+  resumedGuest.send(
+    JSON.stringify({
+      type: 'damage',
+      damage: 12,
+      target: 'other',
+      head: false,
+      weapon: 'ASSAULT RIFLE',
+      weaponId: 'ar',
+      eventId: 'guest-shot',
+    })
+  );
+  assert.equal((await hostDamagedByGuest).hp, 88);
+
+  // Unfrozen guest still cannot freeze host (host-only)
+  const hostAfterGuestFreeze = [];
+  const collectHostAfter = (raw) => hostAfterGuestFreeze.push(JSON.parse(String(raw)));
+  const guestAfterGuestFreeze = [];
+  const collectGuestAfter = (raw) => guestAfterGuestFreeze.push(JSON.parse(String(raw)));
+  host.on('message', collectHostAfter);
+  resumedGuest.on('message', collectGuestAfter);
+  resumedGuest.send(JSON.stringify({ type: 'freeze', frozen: true }));
+  const hostGotStateAfter = waitForMessage(host, (m) => m.type === 'state');
+  resumedGuest.send(JSON.stringify({ type: 'state', x: 2, y: 0, z: 3, yaw: 0, slot: 0 }));
+  await hostGotStateAfter;
+  host.off('message', collectHostAfter);
+  resumedGuest.off('message', collectGuestAfter);
+  assert.equal(hostAfterGuestFreeze.some((m) => m.type === 'freeze_state'), false);
+  assert.equal(guestAfterGuestFreeze.some((m) => m.type === 'freeze_state'), false);
+
+  // Host freezes guest again, then new round clears freeze state so guest can shoot
+  const hostRefreezeAck = waitForMessage(host, (m) => m.type === 'freeze_state');
+  const guestRefreezeMsg = waitForMessage(resumedGuest, (m) => m.type === 'freeze_state');
+  host.send(JSON.stringify({ type: 'freeze', frozen: true }));
+  assert.deepEqual(await hostRefreezeAck, { type: 'freeze_state', target: 'other', frozen: true });
+  assert.deepEqual(await guestRefreezeMsg, { type: 'freeze_state', target: 'self', frozen: true });
+
+  const round2Promise = waitForMessage(resumedGuest, (m) => m.type === 'round_start');
+  host.send(JSON.stringify({ type: 'round_start', round: 2 }));
+  await round2Promise;
+
+  const hostGotGuestShot = waitForMessage(host, (m) => m.type === 'shot_fx');
+  resumedGuest.send(
+    JSON.stringify({
+      type: 'shot_fx',
+      origin: { x: 0, y: 1, z: 0 },
+      muzzle: { x: 0.2, y: 1, z: -0.5 },
+      dir: { x: 0, y: 0, z: -1 },
+      stopDist: 10,
+      color: 0xef4444,
+      weaponId: 'ar',
+      eventId: 'round2-guest-shot',
+      impact: true,
+    })
+  );
+  assert.equal((await hostGotGuestShot).eventId, 'round2-guest-shot');
+
+  host.send(JSON.stringify({ type: 'leave' }));
+  resumedGuest.send(JSON.stringify({ type: 'leave' }));
+  host.close();
+  resumedGuest.close();
+});

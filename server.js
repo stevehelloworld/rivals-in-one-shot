@@ -174,6 +174,7 @@ const wss = new WebSocketServer({
  *   guestTimer: NodeJS.Timeout|null,
  *   hp: {host: number, guest: number},
  *   score: {host: number, guest: number},
+ *   frozen: {host: boolean, guest: boolean},
  *   events: {host: Map<string, object>, guest: Map<string, object>},
  *   round: number,
  *   state: 'waiting'|'playing'|'round_end'
@@ -278,6 +279,10 @@ function resumeRoom(ws, msg) {
     state: room.state,
     hp: room.hp[role],
     score: scoreFor(room, role),
+    frozen: {
+      self: Boolean(room.frozen[role]),
+      enemy: Boolean(room.frozen[otherRole(role)]),
+    },
     peerReady: Boolean(room[otherRole(role)]),
   });
   sendWs(room[otherRole(role)], { type: 'peer_resumed' });
@@ -287,6 +292,8 @@ function resumeRoom(ws, msg) {
 function finishRound(room, targetRole, weapon) {
   if (room.state !== 'playing') return;
   room.state = 'round_end';
+  room.frozen.host = false;
+  room.frozen.guest = false;
   const winnerRole = otherRole(targetRole);
   room.score[winnerRole]++;
   for (const role of ['host', 'guest']) {
@@ -340,6 +347,7 @@ function validateDamageEvent(room, ws, msg) {
   pruneEvents(events);
   const event = events.get(msg.eventId);
   if (!event || event.weaponId !== msg.weaponId) return false;
+  if (room.frozen[ws.role] && !event.projectile) return false;
   if (msg.target === 'self' && !event.projectile) return false;
   if (event.targets.has(msg.target)) return false;
   const maxDamage = MAX_EVENT_DAMAGE[msg.weaponId] || 0;
@@ -442,6 +450,7 @@ wss.on('connection', (ws) => {
         guestTimer: null,
         hp: { host: 100, guest: 100 },
         score: { host: 0, guest: 0 },
+        frozen: { host: false, guest: false },
         events: { host: new Map(), guest: new Map() },
         round: 0,
         state: 'waiting',
@@ -504,6 +513,8 @@ wss.on('connection', (ws) => {
       room.score.guest = 0;
       room.hp.host = 100;
       room.hp.guest = 100;
+      room.frozen.host = false;
+      room.frozen.guest = false;
       room.round = 0;
       room.state = 'waiting';
       room.events.host.clear();
@@ -517,6 +528,8 @@ wss.on('connection', (ws) => {
       room.round = out.round;
       room.hp.host = 100;
       room.hp.guest = 100;
+      room.frozen.host = false;
+      room.frozen.guest = false;
       room.state = 'playing';
       room.events.host.clear();
       room.events.guest.clear();
@@ -528,8 +541,24 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (out.type === 'freeze') {
+      if (ws.role !== 'host' || room.state !== 'playing' || room.frozen[ws.role]) return;
+      const targetRole = otherRole(ws.role);
+      room.frozen[targetRole] = out.frozen;
+      sendWs(ws, { type: 'freeze_state', target: 'other', frozen: out.frozen });
+      sendWs(peer, { type: 'freeze_state', target: 'self', frozen: out.frozen });
+      return;
+    }
+
     if (out.type === 'damage') {
       applyDamage(room, ws, out);
+      return;
+    }
+
+    if (
+      room.frozen[ws.role] &&
+      (out.type === 'shot_fx' || out.type === 'melee' || out.type === 'nade')
+    ) {
       return;
     }
 

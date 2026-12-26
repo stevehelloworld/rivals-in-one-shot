@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { setRivalFrozenVisual } from './map.js';
 
 /** Networked rival avatar (position driven by peer state packets). */
 export class RemotePlayer {
@@ -14,9 +15,21 @@ export class RemotePlayer {
     this.slot = 0;
     this.name = 'RIVAL';
     this._gotState = false;
+    this.frozen = false;
+    this._hitFlashT = null;
+  }
+
+  setFrozen(frozen) {
+    this.frozen = Boolean(frozen);
+    setRivalFrozenVisual(this.mesh, this.frozen);
   }
 
   spawn(pos) {
+    if (this._hitFlashT) {
+      clearTimeout(this._hitFlashT);
+      this._hitFlashT = null;
+    }
+    this.setFrozen(false);
     this.position.copy(pos);
     this.targetPos.copy(pos);
     this.hp = this.maxHp;
@@ -46,10 +59,12 @@ export class RemotePlayer {
     this.hp = Math.max(0, this.hp - amount);
     const body = this.mesh.userData.body;
     if (body) {
+      if (this._hitFlashT) clearTimeout(this._hitFlashT);
       body.material.emissive = new THREE.Color(0xffffff);
       body.material.emissiveIntensity = 0.8;
-      setTimeout(() => {
-        body.material.emissiveIntensity = 0;
+      this._hitFlashT = setTimeout(() => {
+        this._hitFlashT = null;
+        setRivalFrozenVisual(this.mesh, this.frozen);
       }, 60);
     }
     if (this.hp <= 0) {

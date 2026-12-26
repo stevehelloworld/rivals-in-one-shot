@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { stairFloor } from './stairs.mjs';
 import { createLoadout } from './weapons.js';
 import { ArenaNavigator } from './navigation.mjs';
+import { setRivalFrozenVisual } from './map.js';
 
 const JUMP = 9.2;
 const GRAVITY = 28;
@@ -73,7 +74,14 @@ export class Bot {
     this.aimTarget = new THREE.Vector3();
     this.lastPlayerPos = new THREE.Vector3();
     this.playerVel = new THREE.Vector3();
+    this.frozen = false;
+    this._hitFlashT = null;
     this.setDifficulty(difficulty);
+  }
+
+  setFrozen(frozen) {
+    this.frozen = Boolean(frozen);
+    setRivalFrozenVisual(this.mesh, this.frozen);
   }
 
   /** @param {BotDifficulty|string} id */
@@ -100,6 +108,11 @@ export class Bot {
   }
 
   spawn(pos) {
+    if (this._hitFlashT) {
+      clearTimeout(this._hitFlashT);
+      this._hitFlashT = null;
+    }
+    this.setFrozen(false);
     this.navigator = new ArenaNavigator(this.colliders);
     this.navTimer = 0;
     this.path = [];
@@ -130,10 +143,12 @@ export class Bot {
     this.hp = Math.max(0, this.hp - amount);
     const body = this.mesh.userData.body;
     if (body) {
+      if (this._hitFlashT) clearTimeout(this._hitFlashT);
       body.material.emissive = new THREE.Color(0xffffff);
       body.material.emissiveIntensity = 0.8;
-      setTimeout(() => {
-        body.material.emissiveIntensity = 0;
+      this._hitFlashT = setTimeout(() => {
+        this._hitFlashT = null;
+        setRivalFrozenVisual(this.mesh, this.frozen);
       }, 60);
     }
     // When hurt, briefly strafe harder
@@ -152,6 +167,7 @@ export class Bot {
     const nades = [];
 
     if (!this.alive) return { shots, nades, melee };
+    if (this.frozen) return { shots, nades, melee };
 
     // Estimate player velocity for lead aim
     if (this.lastPlayerPos.lengthSq() > 0.01) {

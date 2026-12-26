@@ -19,6 +19,7 @@ const RELAY_TYPES = new Set([
   'melee',
   'nade',
   'damage',
+  'freeze',
   'match_start',
   'round_start',
   'rematch',
@@ -151,6 +152,10 @@ function sanitizeRelayMessage(msg) {
         weapon: weaponName(msg.weapon),
         weaponId: weaponId(msg.weaponId),
       };
+    }
+    case 'freeze': {
+      if (typeof msg.frozen !== 'boolean') return null;
+      return { type: 'freeze', frozen: msg.frozen };
     }
     case 'round_start': {
       const round = integer(msg.round, 1, 99);

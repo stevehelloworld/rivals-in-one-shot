@@ -96,3 +96,17 @@ test('accepts bounded projectile data', () => {
   assert.equal(packet.kind, 'rocket');
   assert.equal(packet.weaponId, 'rpg');
 });
+
+test('accepts valid freeze packets and rejects invalid ones', () => {
+  assert.deepEqual(sanitizeRelayMessage({ type: 'freeze', frozen: true }), {
+    type: 'freeze',
+    frozen: true,
+  });
+  assert.deepEqual(sanitizeRelayMessage({ type: 'freeze', frozen: false, extra: 1 }), {
+    type: 'freeze',
+    frozen: false,
+  });
+  assert.equal(sanitizeRelayMessage({ type: 'freeze' }), null);
+  assert.equal(sanitizeRelayMessage({ type: 'freeze', frozen: 'true' }), null);
+  assert.equal(sanitizeRelayMessage({ type: 'freeze', frozen: 1 }), null);
+});
